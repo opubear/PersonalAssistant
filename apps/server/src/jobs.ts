@@ -1,7 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { AppError, type ClaimedJob, type Job, type JobInput } from '@qiyi/contracts';
-import { assertRevision, publicJob, Store } from './store.js';
+import { assertRevision, publicJob, Store, type StoredJob } from './store.js';
 import { now } from './data-service.js';
+
+const JOB_TIMEOUT_MS = 5 * 60_000;
+const JOB_TIMEOUT_ERROR = '执行端超过五分钟未回报，执行结果未知；请核对本机后决定是否新建任务。';
+
+function reachedDeadline(job: StoredJob, timestamp: number): boolean {
+  return Boolean(job.startedAt && Date.parse(job.startedAt) <= timestamp - JOB_TIMEOUT_MS);
+}
 
 export class JobService {
   constructor(private readonly store: Store) {}
@@ -92,14 +99,20 @@ export class JobService {
   }
 
   finish(id: string, claimToken: string, success: boolean, output: string): Job {
-    return this.store.transaction(() => {
+    const finished = this.store.transaction(() => {
       const job = this.store.need('jobs', id);
       if (job.claimToken !== claimToken) throw new AppError('INVALID_CLAIM', '执行令牌不匹配', 409);
       const status = success ? 'succeeded' : 'failed';
-      if (job.status === status && (success ? job.result : job.error) === output)
-        return publicJob(job);
-      if (job.status !== 'running')
-        throw new AppError('INVALID_JOB_STATE', '此任务已结束，不能再次回报', 409);
+      if (job.status !== 'running') {
+        // An expiration written by the server is not a previously accepted report.
+        const expired =
+          job.error === JOB_TIMEOUT_ERROR && reachedDeadline(job, Date.parse(job.updatedAt));
+        if (!expired && job.status === status && (success ? job.result : job.error) === output)
+          return publicJob(job);
+        return null;
+      }
+      const reportedAt = Date.now();
+      if (this.expireJob(job, reportedAt)) return null;
       return publicJob(
         this.store.put('jobs', id, {
           ...job,
@@ -107,10 +120,13 @@ export class JobService {
           result: success ? output : null,
           error: success ? null : output,
           revision: job.revision + 1,
-          updatedAt: now(),
+          updatedAt: new Date(reportedAt).toISOString(),
         }),
       );
     });
+    // Report the conflict after committing any expiration for this job.
+    if (!finished) throw new AppError('INVALID_JOB_STATE', '此任务已结束，不能再次回报', 409);
+    return finished;
   }
 
   remove(id: string, revision: number): void {
@@ -125,17 +141,19 @@ export class JobService {
 
   /** Never retry an ambiguous side effect after a worker crash. */
   expireRunning(): void {
-    const cutoff = Date.now() - 5 * 60_000;
-    for (const job of this.store.list('jobs')) {
-      if (job.status !== 'running' || !job.startedAt || Date.parse(job.startedAt) > cutoff)
-        continue;
-      this.store.put('jobs', job.id, {
-        ...job,
-        status: 'failed',
-        error: '执行端超过五分钟未回报，执行结果未知；请核对本机后决定是否新建任务。',
-        revision: job.revision + 1,
-        updatedAt: now(),
-      });
-    }
+    const timestamp = Date.now();
+    for (const job of this.store.list('jobs')) this.expireJob(job, timestamp);
+  }
+
+  private expireJob(job: StoredJob, timestamp: number): boolean {
+    if (job.status !== 'running' || !reachedDeadline(job, timestamp)) return false;
+    this.store.put('jobs', job.id, {
+      ...job,
+      status: 'failed',
+      error: JOB_TIMEOUT_ERROR,
+      revision: job.revision + 1,
+      updatedAt: new Date(timestamp).toISOString(),
+    });
+    return true;
   }
 }

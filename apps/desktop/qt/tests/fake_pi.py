@@ -32,7 +32,7 @@ for line in sys.stdin.buffer:
     record = json.loads(line)
     kind = record.get("type")
     if kind == "get_state":
-        emit({"id": record["id"], "type": "response", "success": True})
+        emit({"id": record["id"], "type": "response", "success": True, "data": {"model": {"input": ["text", "image"]}}})
     elif kind == "prompt":
         emit({"id": record["id"], "type": "response", "success": True, "data": {"disposition": "started"}})
         prompt = record["message"]

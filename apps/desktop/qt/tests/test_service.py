@@ -1,4 +1,4 @@
-"""Runs the real Swift service and a local fake agent; no model account needed."""
+"""Runs the capture service and a local fake agent; no model account needed."""
 import json
 import base64
 import os
@@ -14,8 +14,17 @@ import unittest
 
 class Service:
     def __init__(self, directory):
+        # All automatic default-reader requests stay inside the offline fixture.
+        commands = Path(directory) / "test-commands"
+        commands.mkdir(exist_ok=True)
+        codex = commands / "codex"
+        codex.write_text("#!" + sys.executable + "\nimport runpy\nrunpy.run_path(" +
+                         repr(str(Path(__file__).with_name("fake_codex.py"))) + ", run_name='__main__')\n")
+        codex.chmod(0o700)
+        environment = {**os.environ, "PATH": str(commands) + os.pathsep + os.environ.get("PATH", ""),
+                       "QIYI_FAKE_CODEX_TRACE": str(Path(directory) / "codex-trace.jsonl")}
         self.process = subprocess.Popen([os.environ["QIYI_TEST_BACKEND"], "--directory", str(directory), "--no-hotkey"],
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=environment)
         self.records = queue.Queue()
         self.saved = []
         self.counter = 0
@@ -127,7 +136,8 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(trace.exists(), "Saving reader settings must not launch a model")
         for _ in range(2):
             item = self.add_image()
-            self.service.request("library/summarize", {"id": item["id"]})
+            self.service.wait(lambda record: record.get("event") == "analysisChanged" and
+                              record["data"]["id"] == item["id"] and record["data"]["analysis"]["stage"] == "completed")
             content = self.service.request("library/content", {"id": item["id"]})
             self.assertEqual(Path(content["summaryPath"]).read_text(), content["item"]["summary"])
         records = [json.loads(line) for line in trace.read_text().splitlines()]
@@ -169,11 +179,90 @@ class ServiceTests(unittest.TestCase):
         first = self.add_image()
         self.service.wait(lambda item: item.get("event") == "warning" and "概述未完成" in item["data"]["message"])
         self.assertEqual(self.service.request("library/content", {"id": first["id"]})["item"]["state"], "failed")
+        analysis = self.service.request("library/content", {"id": first["id"]})["item"]["analysis"]
+        self.assertEqual(analysis["stage"], "failed")
+        self.assertIn("测试读图失败", analysis["message"])
         second = self.add_image()
         self.service.request("library/summarize", {"id": second["id"]})
         self.assertEqual(self.service.request("library/content", {"id": second["id"]})["item"]["state"], "ready")
         answer = self.service.request("chat/ask", {"text": "概述即可"})
         self.assertIn("没有引用原文", answer["response"])
+
+    def test_analysis_status_follows_each_image_through_queue_interaction_and_reconfiguration(self):
+        self.configure_reader("--hold-reader")
+        first = self.add_image()
+        interaction = self.service.wait(lambda record: record.get("event") == "interaction")
+        second, third = self.add_image(), self.add_image()
+        items = {item["id"]: item for item in self.service.request("library/list")}
+        self.assertEqual(items[first["id"]]["analysis"]["stage"], "waiting_input")
+        self.assertEqual(items[second["id"]]["analysis"]["queuePosition"], 1)
+        self.assertEqual(items[third["id"]]["analysis"]["queuePosition"], 2)
+        self.assertEqual(self.service.request("library/content", {"id": third["id"]})["item"]["analysis"]["stage"], "queued")
+        self.service.request("interaction/respond", {"id": interaction["data"]["id"], "kind": "choice", "value": "允许本次"})
+        self.service.wait(lambda record: record.get("event") == "interaction")
+        items = {item["id"]: item for item in self.service.request("library/list")}
+        self.assertEqual(items[first["id"]]["analysis"]["stage"], "completed")
+        self.assertEqual(items[second["id"]]["analysis"]["stage"], "waiting_input")
+        self.assertEqual(items[third["id"]]["analysis"]["queuePosition"], 1)
+        self.configure_reader()
+        for item in [second, third]:
+            analysis = self.service.request("library/content", {"id": item["id"]})["item"]["analysis"]
+            self.assertEqual(analysis["stage"], "interrupted")
+            self.assertIn("设置已更改", analysis["message"])
+        self.service.request("library/summarize", {"id": second["id"]})
+        self.assertEqual(self.service.request("library/content", {"id": second["id"]})["item"]["analysis"]["stage"], "completed")
+        self.service.close()
+        self.service = Service(self.directory.name)
+        self.assertEqual(self.service.request("library/content", {"id": third["id"]})["item"]["analysis"]["stage"], "interrupted")
+
+    def test_default_reader_summarizes_without_saving_settings_or_clicking_generate(self):
+        # A question-agent configuration must not replace the new reader defaults.
+        (Path(self.directory.name) / "agent-settings.json").write_text(json.dumps(self.configuration()))
+        state = self.service.request("initialize")
+        self.assertTrue(state["reader"]["configured"])
+        self.assertEqual(state["reader"]["configuration"]["model"], "gpt-6-luna")
+        self.assertEqual(state["reader"]["configuration"]["reasoningEffort"], "medium")
+        trace = Path(self.directory.name) / "codex-trace.jsonl"
+        self.assertFalse(trace.exists(), "Initialization must not start a model")
+        item = self.add_image()
+        self.service.wait(lambda record: record.get("event") == "analysisChanged" and
+                          record["data"]["id"] == item["id"] and record["data"]["analysis"]["stage"] == "completed")
+        self.assertIn("Codex Luna", self.service.request("library/content", {"id": item["id"]})["item"]["summary"])
+        requests = [json.loads(line) for line in trace.read_text().splitlines()]
+        self.assertEqual(next(record for record in requests if record.get("method") == "thread/start")["params"]["model"], "gpt-6-luna")
+        turn = next(record for record in requests if record.get("method") == "turn/start")["params"]
+        self.assertEqual(turn["effort"], "medium")
+        self.assertEqual(turn["input"][1]["type"], "localImage")
+
+    def test_missing_codex_prompts_for_settings_and_saving_a_replacement_automatically_retries(self):
+        config = {"provider": "codex", "executable": str(Path(self.directory.name) / "not-installed"),
+                  "arguments": ["app-server"], "basePrompt": ""}
+        (Path(self.directory.name) / "reader-settings.json").write_text(json.dumps(config))
+        item = self.add_image()
+        error = self.service.wait(lambda record: record.get("event") == "readerError")
+        self.assertEqual(error["data"]["id"], item["id"])
+        self.assertIn("找不到启动程序", error["data"]["message"])
+        self.assertEqual(self.service.request("library/content", {"id": item["id"]})["item"]["analysis"]["stage"], "failed")
+        self.configure_reader()
+        self.service.wait(lambda record: record.get("event") == "analysisChanged" and
+                          record["data"]["id"] == item["id"] and record["data"]["analysis"]["stage"] == "completed")
+        self.assertEqual(self.service.request("library/content", {"id": item["id"]})["item"]["state"], "ready")
+
+    def test_unavailable_model_and_crash_recovery_do_not_claim_to_be_running(self):
+        (Path(self.directory.name) / "reader-settings.json").write_text(json.dumps({
+            "provider": "codex", "executable": "codex", "arguments": ["app-server"], "basePrompt": "", "model": "unavailable-model"}))
+        item = self.add_image()
+        error = self.service.wait(lambda record: record.get("event") == "readerError")
+        self.assertIn("模型不可用", error["data"]["message"])
+        self.service.close()
+        index_path = Path(self.directory.name) / "library/index.json"
+        index = json.loads(index_path.read_text())
+        index["entries"][item["id"]]["analysis"] = {"stage": "analyzing", "updatedAt": "2026-11-22T00:00:00.000Z"}
+        index_path.write_text(json.dumps(index), encoding="utf-8")
+        self.service = Service(self.directory.name)
+        analysis = self.service.request("library/content", {"id": item["id"]})["item"]["analysis"]
+        self.assertEqual(analysis["stage"], "interrupted")
+        self.assertIn("服务中断", analysis["message"])
 
     def test_reader_settings_survive_a_restart_independently_of_conversation_settings(self):
         reader = self.configure_reader("--trace", str(Path(self.directory.name) / "separate-reader.jsonl"))

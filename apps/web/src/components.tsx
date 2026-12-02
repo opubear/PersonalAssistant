@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { X, Feather, Pencil, Check, Trash2, ArrowUpRight, AlertCircle } from 'lucide-react';
 import { categoryLabels, type Memory, type MemoryInput } from '@qiyi/contracts';
-import { client, formatTime } from './api.js';
-import { useAssistant } from './state.js';
+import { AlertCircle, ArrowUpRight, Check, Feather, Pencil, Trash2, X } from 'lucide-react';
+import { useEffect, useRef, type ReactNode } from 'react';
+import { formatTime } from './format.js';
+import { useMemoryCardViewModel } from './viewmodels/useMemoryCardViewModel.js';
+import { useMemoryEditorViewModel } from './viewmodels/useMemoryEditorViewModel.js';
 
 export function Modal({
   title,
@@ -118,17 +119,6 @@ export function StatusBadge({ status }: { status: string }) {
   );
 }
 
-export function memoryInput(memory: Memory): MemoryInput {
-  return {
-    title: memory.title,
-    content: memory.content,
-    category: memory.category,
-    tags: memory.tags,
-    confidence: memory.confidence,
-    status: memory.status,
-  };
-}
-
 const memoryOriginLabels: Record<Memory['origin'], string> = {
   manual: '由你维护',
   ai: 'AI 提取',
@@ -144,7 +134,7 @@ export function MemoryCard({
   onEdit: (memory: Memory) => void;
   compact?: boolean;
 }) {
-  const { mutate, confirm, busy } = useAssistant();
+  const { confirmMemory, deleteMemory, busy } = useMemoryCardViewModel({ memory, onEdit, compact });
   return (
     <article className={`memory-card ${compact ? 'compact' : ''}`}>
       <div className="memory-card-top">
@@ -178,18 +168,7 @@ export function MemoryCard({
               title="确认这条资料"
               aria-label={`确认 ${memory.title}`}
               disabled={busy}
-              onClick={() =>
-                void mutate(
-                  () =>
-                    client.call('memories.update', {
-                      ...memoryInput(memory),
-                      id: memory.id,
-                      revision: memory.revision,
-                      status: 'confirmed',
-                    }),
-                  '已加入个人资料',
-                )
-              }
+              onClick={confirmMemory}
             >
               <Check size={17} />
             </button>
@@ -206,11 +185,7 @@ export function MemoryCard({
             <button
               className="icon-button danger-text"
               aria-label={`删除 ${memory.title}`}
-              onClick={() =>
-                confirm('删除这条资料？', '这条资料将从个人上下文中移除，原始记录仍会保留。', () =>
-                  client.call('memories.delete', { id: memory.id, revision: memory.revision }),
-                )
-              }
+              onClick={deleteMemory}
             >
               <Trash2 size={15} />
             </button>
@@ -222,43 +197,8 @@ export function MemoryCard({
 }
 
 export function MemoryEditor({ memory, onClose }: { memory?: Memory; onClose: () => void }) {
-  const { mutate, busy, snapshot } = useAssistant();
-  const [form, setForm] = useState<MemoryInput>(
-    memory
-      ? memoryInput(memory)
-      : {
-          category: 'preference',
-          title: '',
-          content: '',
-          tags: [],
-          confidence: 1,
-          status: 'confirmed',
-        },
-  );
-  const [tags, setTags] = useState(form.tags.join(', '));
-  const [evidence, setEvidence] = useState<string | null>(null);
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    const input = {
-      ...form,
-      tags: [
-        ...new Set(
-          tags
-            .split(/[,，]/)
-            .map((tag) => tag.trim())
-            .filter(Boolean),
-        ),
-      ],
-    };
-    const success = await mutate(
-      () =>
-        memory
-          ? client.call('memories.update', { ...input, id: memory.id, revision: memory.revision })
-          : client.call('memories.create', input),
-      '资料已保存',
-    );
-    if (success) onClose();
-  };
+  const { loadEvidence, busy, snapshot, form, setForm, tags, setTags, evidence, submit } =
+    useMemoryEditorViewModel({ memory, onClose });
   return (
     <Modal
       title={memory ? '编辑个人资料' : '记下一条关于你的事'}
@@ -343,18 +283,7 @@ export function MemoryEditor({ memory, onClose }: { memory?: Memory; onClose: ()
             {memory.evidenceIds.map((id) => {
               const item = snapshot.observations.find((observation) => observation.id === id);
               return (
-                <button
-                  type="button"
-                  key={id}
-                  onClick={async () => {
-                    try {
-                      const record = await client.call('observations.get', { id });
-                      setEvidence(record.content);
-                    } catch {
-                      setEvidence('此条原始记录已删除。');
-                    }
-                  }}
-                >
+                <button type="button" key={id} onClick={() => void loadEvidence(id)}>
                   {item ? item.content.slice(0, 70) : `查看原始记录 ${id.slice(0, 8)}`}
                   <ArrowUpRight size={14} />
                 </button>

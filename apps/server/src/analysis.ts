@@ -10,6 +10,9 @@ import { Store } from './store.js';
 import { now } from './data-service.js';
 import { extractionSchema, type Extractor } from './extractor.js';
 
+const MAX_BATCH_ITEMS = 25;
+const MAX_BATCH_CHARACTERS = 70_000;
+
 export class AnalysisService {
   private active: Promise<AnalysisRun> | undefined;
   constructor(
@@ -58,7 +61,7 @@ export class AnalysisService {
     if (!this.extractor)
       throw new AppError(
         'AI_NOT_CONFIGURED',
-        '请在服务器 .env 配置 MODEL_BASE_URL 和 MODEL_NAME',
+        '请在服务器 .env 配置 MODEL_PROVIDER 和 API 密钥，或配置 MODEL_BASE_URL 和 MODEL_NAME',
         503,
       );
     if (this.active) throw new AppError('ANALYSIS_BUSY', '已有分析正在进行，请稍后查看结果', 409);
@@ -70,12 +73,24 @@ export class AnalysisService {
       );
     const pending = this.pending(sourceId, automatic);
     const batch: Observation[] = [];
-    let chars = 0;
+    let chars = 2; // JSON array brackets
+    let oversizedId: string | undefined;
     for (const item of pending) {
       const cost = JSON.stringify(item).length;
-      if (batch.length >= 25 || chars + cost > 70_000) break;
+      if (cost + 2 > MAX_BATCH_CHARACTERS) {
+        oversizedId ??= item.id;
+        continue;
+      }
+      const nextSize = chars + cost + (batch.length ? 1 : 0);
+      if (nextSize > MAX_BATCH_CHARACTERS) break;
       batch.push(item);
-      chars += cost;
+      chars = nextSize;
+      if (batch.length === MAX_BATCH_ITEMS) break;
+    }
+    if (!batch.length && oversizedId) {
+      const message = `待分析记录 ${oversizedId} 超出单条分析容量，请缩短或拆分后手动分析。`;
+      if (automatic) this.store.put('runtime', 'analysis', { automaticAnalysisPause: message });
+      throw new AppError('OBSERVATION_TOO_LARGE', message, 409);
     }
     if (!batch.length)
       throw new AppError('NOTHING_TO_ANALYZE', '没有待分析的用户消息或使用事件', 409);

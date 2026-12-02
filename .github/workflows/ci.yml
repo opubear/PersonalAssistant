@@ -30,3 +30,47 @@ jobs:
       - run: npm run check
         env:
           ENV_FILE: /dev/null
+
+  desktop-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ENV_FILE: /dev/null
+      MCP_ENV_FILE: /dev/null
+      QT_QPA_PLATFORM: offscreen
+      XDG_SESSION_TYPE: x11
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++ qt6-base-dev libx11-dev libxcomposite-dev libxext-dev libxtst6 xvfb dbus-x11
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Prevent accidental Swift dependencies on Linux
+        run: |
+          mkdir -p .local/no-swift
+          for tool in swift swiftc xcrun; do
+            printf '#!/bin/sh\necho "Linux must not invoke Swift" >&2\nexit 99\n' > ".local/no-swift/$tool"
+            chmod +x ".local/no-swift/$tool"
+          done
+          echo "$PWD/.local/no-swift" >> "$GITHUB_PATH"
+      - run: ./test-desktop.sh
+      - run: ./build-desktop.sh
+
+  desktop-macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      ENV_FILE: /dev/null
+      MCP_ENV_FILE: /dev/null
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: brew install qt cmake
+      - run: npm ci
+      - run: ./test-desktop.sh
+      - run: ./build-desktop.sh

@@ -1,0 +1,8 @@
+{
+  "uuid": "qiyi-window-capture@local.qiyi",
+  "name": "Qiyi Window Capture",
+  "description": "Capture the active window for Qiyi through an authenticated session D-Bus interface.",
+  "shell-version": ["50"],
+  "version": 1,
+  "version-name": "0.1.0"
+}

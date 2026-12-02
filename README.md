@@ -8,6 +8,10 @@
 
 桌面读图使用独立临时 Agent：每份截图接收固定提示词与图片，概述直接写入文件并通知界面刷新，然后退出。持久问答 Agent 优先读取概述，需要细节时才核对原件；读图程序、启动参数与 Codex 思考深度可单独配置。
 
+GNOME Shell 50 / Wayland 可安装 [独立活动窗口截图插件](plugins/gnome-window-capture/README.md)，免去系统截图选择器。插件位于 `plugins/` 下单独管理，应用通过 D-Bus 调用；安装、启用、停用与卸载均有独立命令。
+
+桌面与网页均支持浅色、深色和跟随系统（默认），并保存各自的外观偏好。界面按 MVVM 分层，布局与控件通过 ViewModel 的状态和命令连接业务，方便后续重新设计。详见 [界面与主题架构](docs/ui-architecture.md)。
+
 ## 本机启动
 
 需要 Node.js 24 LTS（本次验证为 24.18.0）与 npm。所有命令从项目根目录运行。
@@ -54,7 +58,7 @@ apps/
   bridge/     仅监听本机的浏览器桥接，同时运行适配器
   daemon/     独立运行适配器，不启动浏览器或网页服务
   desktop/    本地优先的桌面后端；qt/ 是 C++ / Qt 界面与交互测试
-  capture/    Swift 截图服务、平台适配、Agent 协议、资料库与测试
+  capture/    共用 Node 资料与 Agent 服务；Sources/ 提供 macOS Swift 原生 helper
 packages/
   contracts/  Zod 校验、实体类型、RPC 方法契约
   client/     类型化 API 客户端、HTTP 传输；/node 导出 SSH 传输
@@ -107,6 +111,8 @@ npm run install:skill # 安装到用户 Skill 目录；已有同名 Skill 不覆
 
 ## AI 配置
 
+桌面端可以分别选择 Codex、OpenAI API 或 DeepSeek。Linux 还支持 GPT-Live 双向语音，配置与使用方式见 [桌面 AI 和语音](docs/desktop.md#语音和-ai-提供方)。
+
 在**服务器** `.env` 填写以下项后重启后端：
 
 ```dotenv
@@ -117,6 +123,8 @@ MODEL_JSON_MODE=true
 ```
 
 `MODEL_BASE_URL` 是包含版本前缀的基础地址，不包含 `/chat/completions`。本地模型可使用 `http://127.0.0.1:1234/v1`，API key 可以为空；远端模型要求 HTTPS。模型名由你选择，没有隐式默认或付费调用。
+
+也可以设置 `MODEL_PROVIDER=openai` 或 `MODEL_PROVIDER=deepseek`，使用对应官方端点，读取 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY`。此时可选填 `MODEL_NAME` 来覆盖默认模型。
 
 兼容接口应支持 `messages`、`store: false` 和 JSON 输出；若提供商不支持 `response_format`，设 `MODEL_JSON_MODE=false`，服务仍会严格校验返回 JSON。单批最多 25 条记录、约 70,000 字符输入，不保证任意小上下文模型都能容纳。没有配置模型、超时、拒绝、截断、格式错误或虚构证据均明确失败，不使用规则冒充 AI 输出。
 

@@ -1,115 +1,65 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  LayoutDashboard,
-  Fingerprint,
-  Waypoints,
-  Sparkles,
-  SlidersHorizontal,
-  PanelLeftClose,
   ArrowUpRight,
+  BookOpenText,
   Check,
-  X,
-  Menu,
+  CircleHelp,
+  Fingerprint,
+  LayoutDashboard,
   Leaf,
   LockKeyhole,
+  Menu,
+  PanelLeftClose,
   RefreshCw,
-  CircleHelp,
-  BookOpenText,
+  SlidersHorizontal,
+  Sparkles,
+  Waypoints,
+  X,
 } from 'lucide-react';
-import type { Snapshot } from '@qiyi/contracts';
-import { client, localStatus, type LocalStatus } from './api.js';
-import { AssistantContext, type Page } from './state.js';
 import { Modal } from './components.js';
-import { Overview, Memories } from './pages/Memories.js';
-import { Sources } from './pages/Sources.js';
 import { Actions } from './pages/Actions.js';
+import { Memories, Overview } from './pages/Memories.js';
 import { ContextPage, Settings } from './pages/Settings.js';
+import { Sources } from './pages/Sources.js';
+import { AssistantContext } from './state.js';
+import { ThemePicker } from './ThemePicker.js';
+import { useAppViewModel } from './viewmodels/useAppViewModel.js';
 
 const navigation = [
-  { id: 'overview', label: '空间概览', icon: LayoutDashboard },
-  { id: 'memories', label: '我的资料', icon: Fingerprint },
+  { id: 'overview', label: '工作台', icon: LayoutDashboard },
+  { id: 'memories', label: '个人记忆', icon: Fingerprint },
   { id: 'sources', label: '信息来源', icon: Waypoints },
-  { id: 'actions', label: '自动行动', icon: Sparkles },
-  { id: 'context', label: '个性化上下文', icon: BookOpenText },
+  { id: 'actions', label: '行动任务', icon: Sparkles },
+  { id: 'context', label: '共享上下文', icon: BookOpenText },
 ] as const;
 
 export function App() {
-  const [page, setPage] = useState<Page>('overview');
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [local, setLocal] = useState<LocalStatus | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [menu, setMenu] = useState(false);
-  const [toast, setToast] = useState<{ message: string; error: boolean } | null>(null);
-  const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const refreshSequence = useRef(0);
-  const [confirmation, setConfirmation] = useState<{
-    title: string;
-    description: string;
-    work: () => Promise<unknown>;
-  } | null>(null);
-  const refresh = useCallback(async () => {
-    const sequence = ++refreshSequence.current;
-    const [remote, localResult] = await Promise.allSettled([
-      client.call('snapshot.get', {}),
-      localStatus(),
-    ]);
-    if (sequence !== refreshSequence.current) return;
-    if (remote.status === 'rejected') throw remote.reason;
-    setSnapshot(remote.value);
-    setError(null);
-    if (localResult.status === 'fulfilled') setLocal(localResult.value);
-  }, []);
-
-  useEffect(() => {
-    const load = () => {
-      void refresh().catch((error) =>
-        setError(error instanceof Error ? error.message : String(error)),
-      );
-    };
-    load();
-    const interval = setInterval(load, 15000);
-    return () => {
-      clearInterval(interval);
-      clearTimeout(toastTimer.current);
-    };
-  }, [refresh]);
-
-  const notify = (message: string, error = false) => {
-    clearTimeout(toastTimer.current);
-    setToast({ message, error });
-    toastTimer.current = setTimeout(() => setToast(null), error ? 10000 : 4500);
-  };
-  const mutate = async (work: () => Promise<unknown>, message = '操作已完成') => {
-    if (busy) return false;
-    setBusy(true);
-    try {
-      await work();
-      try {
-        await refresh();
-        notify(message);
-      } catch {
-        notify('操作已保存，但刷新失败。请恢复连接后刷新页面。', true);
-      }
-      return true;
-    } catch (error) {
-      notify(error instanceof Error ? error.message : String(error), true);
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  };
-  const navigate = (next: Page) => {
-    setPage(next);
-    setMenu(false);
-    window.scrollTo({ top: 0 });
-  };
-  const pending = snapshot?.memories.filter((memory) => memory.status === 'proposed').length ?? 0;
-  const activeLabel =
-    page === 'settings' ? '空间设置' : navigation.find((item) => item.id === page)?.label;
-
+  const {
+    retryConnection,
+    refreshData,
+    confirmDeletion,
+    page,
+    snapshot,
+    local,
+    error,
+    busy,
+    menu,
+    setMenu,
+    toast,
+    setToast,
+    confirmation,
+    setConfirmation,
+    refresh,
+    notify,
+    mutate,
+    navigate,
+    pending,
+    activeLabel,
+  } = useAppViewModel();
   return (
     <div className="app-shell">
+      <a className="skip-link" href="#main-content">
+        跳到主要内容
+      </a>
       <aside className={`sidebar ${menu ? 'mobile-open' : ''}`}>
         <button className="brand" onClick={() => navigate('overview')} aria-label="栖忆首页">
           <span className="brand-mark">
@@ -119,23 +69,24 @@ export function App() {
             <strong>
               栖忆<span className="brand-period">.</span>
             </strong>
-            <small>PERSONAL MEMORY</small>
+            <small>个人记忆工作台</small>
           </span>
         </button>
         <div className="workspace-switch">
           <span className="avatar">{snapshot?.profile.name.slice(0, 1) ?? '我'}</span>
           <span>
             <strong>个人空间</strong>
-            <small>一个更懂你的地方</small>
+            <small>收集 · 确认 · 使用</small>
           </span>
           <LockKeyhole size={13} />
         </div>
         <div className="nav-heading">我的工作台</div>
-        <nav>
+        <nav aria-label="主导航">
           {navigation.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               className={`nav-item ${page === id ? 'active' : ''}`}
+              aria-current={page === id ? 'page' : undefined}
               onClick={() => navigate(id)}
             >
               <Icon size={18} strokeWidth={1.7} />
@@ -156,8 +107,9 @@ export function App() {
             onClick={() => navigate('settings')}
           >
             <SlidersHorizontal size={18} />
-            <span>空间设置</span>
+            <span>偏好与设置</span>
           </button>
+          <ThemePicker />
           <div className="sidebar-foot">
             <span>栖忆 · 0.1</span>
             <PanelLeftClose size={15} />
@@ -172,6 +124,7 @@ export function App() {
           <div className="breadcrumb">
             <button
               className="icon-button mobile-menu"
+              aria-expanded={menu}
               aria-label="打开导航"
               onClick={() => setMenu(!menu)}
             >
@@ -182,15 +135,19 @@ export function App() {
             <strong>{activeLabel}</strong>
           </div>
           <div className="topbar-right">
-            <span className={`connection ${error ? 'offline' : ''}`}>
+            <span className={`connection ${error || (snapshot && !local) ? 'offline' : ''}`}>
               <i />
-              {error ? '连接中断' : local?.transport === 'ssh' ? 'SSH 已连接' : '本机已连接'}
+              {error
+                ? '服务器连接中断'
+                : !snapshot
+                  ? '正在连接…'
+                  : !local
+                    ? '本机桥接未连接'
+                    : local.transport === 'ssh'
+                      ? 'SSH 已连接'
+                      : '本机已连接'}
             </span>
-            <button
-              className="icon-button"
-              aria-label="刷新数据"
-              onClick={() => void refresh().catch((error) => notify(String(error), true))}
-            >
+            <button className="icon-button" aria-label="刷新数据" onClick={refreshData}>
               <RefreshCw size={16} className={busy ? 'spin' : ''} />
             </button>
             <button
@@ -202,12 +159,12 @@ export function App() {
             </button>
           </div>
         </header>
-        <main>
+        <main id="main-content" tabIndex={-1}>
           {error && (
             <div className="connection-error">
               <CircleHelp size={18} />
               <span>{error}</span>
-              <button onClick={() => void refresh().catch((error) => setError(String(error)))}>
+              <button onClick={retryConnection}>
                 重试 <ArrowUpRight size={14} />
               </button>
             </div>
@@ -270,13 +227,7 @@ export function App() {
             <button className="button secondary" onClick={() => setConfirmation(null)}>
               取消
             </button>
-            <button
-              className="button danger"
-              disabled={busy}
-              onClick={async () => {
-                if (await mutate(confirmation.work)) setConfirmation(null);
-              }}
-            >
+            <button className="button danger" disabled={busy} onClick={confirmDeletion}>
               确认删除
             </button>
           </div>

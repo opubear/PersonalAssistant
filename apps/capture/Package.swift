@@ -8,9 +8,9 @@ var products: [Product] = [
     .executable(name: "qiyi-capture-service", targets: ["QiyiCaptureService"]),
 ]
 
-var serviceDependencies: [Target.Dependency] = ["QiyiCaptureCore", "QiyiAgents", "QiyiKnowledge"]
+var platformDependencies: [Target.Dependency] = ["QiyiCaptureCore"]
 #if os(macOS)
-serviceDependencies.append("QiyiMacOS")
+platformDependencies.append("QiyiMacOS")
 #endif
 var targets: [Target] = [
     .target(name: "QiyiCaptureCore"),
@@ -19,7 +19,9 @@ var targets: [Target] = [
     .testTarget(name: "QiyiAgentsTests", dependencies: ["QiyiAgents"]),
     .target(name: "QiyiKnowledge", dependencies: ["QiyiAgents", "QiyiCaptureCore"]),
     .testTarget(name: "QiyiKnowledgeTests", dependencies: ["QiyiKnowledge"]),
-    .executableTarget(name: "QiyiCaptureService", dependencies: serviceDependencies),
+    .target(name: "QiyiPlatform", dependencies: platformDependencies),
+    .executableTarget(name: "QiyiCaptureService", dependencies: ["QiyiCaptureCore", "QiyiAgents", "QiyiKnowledge", "QiyiPlatform"]),
+    .testTarget(name: "QiyiCaptureServiceTests", dependencies: ["QiyiCaptureService", "QiyiCaptureCore"]),
 ]
 
 // Non-macOS hosts build the portable service and its tests. Native
@@ -28,10 +30,12 @@ var targets: [Target] = [
 products += [
     .library(name: "QiyiMacOS", targets: ["QiyiMacOS"]),
     .executable(name: "qiyi-capture-cli", targets: ["QiyiCaptureCLI"]),
+    .executable(name: "qiyi-native-service", targets: ["QiyiNativeService"]),
 ]
 targets += [
     .target(name: "QiyiMacOS", dependencies: ["QiyiCaptureCore"]),
     .executableTarget(name: "QiyiCaptureCLI", dependencies: ["QiyiCaptureCore", "QiyiMacOS"]),
+    .executableTarget(name: "QiyiNativeService", dependencies: ["QiyiCaptureCore", "QiyiPlatform"]),
     .testTarget(name: "QiyiMacOSTests", dependencies: ["QiyiMacOS"]),
 ]
 #endif

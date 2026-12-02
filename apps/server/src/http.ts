@@ -31,7 +31,7 @@ export function createServer(
   app.post(
     '/rpc',
     {
-      preHandler: async (request) => {
+      onRequest: async (request) => {
         const provided = Buffer.from(request.headers.authorization ?? '');
         if (provided.length !== expected.length || !timingSafeEqual(provided, expected))
           throw new AppError('UNAUTHORIZED', '无效 API 凭证', 401);

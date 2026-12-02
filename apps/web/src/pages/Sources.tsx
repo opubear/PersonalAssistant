@@ -1,91 +1,65 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { type Observation, type ObservationInput, type Source } from '@qiyi/contracts';
 import {
-  Plus,
-  Upload,
-  FileText,
-  Terminal,
   AppWindow,
-  Pencil,
-  Trash2,
-  Pause,
-  Play,
-  Sparkles,
   ArrowRight,
-  RefreshCw,
   ChevronLeft,
   ChevronRight,
+  FileText,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Sparkles,
+  Terminal,
+  Trash2,
+  Upload,
   Waypoints,
 } from 'lucide-react';
-import {
-  type Source,
-  type SourceInput,
-  type Observation,
-  type ObservationInput,
-} from '@qiyi/contracts';
-import {
-  parseImport,
-  defaultImportRegistry,
-  uploadObservations,
-  type ParseResult,
-} from '@qiyi/adapters';
-import { client, formatTime, syncLocal } from '../api.js';
-import { useAssistant } from '../state.js';
 import { Empty, Modal, PageTitle } from '../components.js';
+import { formatTime } from '../format.js';
+import { useImportDialogViewModel } from '../viewmodels/useImportDialogViewModel.js';
+import { useObservationEditorViewModel } from '../viewmodels/useObservationEditorViewModel.js';
+import { useSourceEditorViewModel } from '../viewmodels/useSourceEditorViewModel.js';
+import { useSourcesViewModel } from '../viewmodels/useSourcesViewModel.js';
 
-const sourceKinds: Record<string, string> = Object.fromEntries([
-  ...defaultImportRegistry.list().map(({ id, title }) => [id, title]),
-  ['manual', '手动记录'],
-]);
 const sourceIcons: Record<string, typeof Terminal> = {
   codex: Terminal,
   'chat-jsonl': FileText,
   'app-jsonl': AppWindow,
   manual: Pencil,
 };
-const sourceInput = (source: Source): SourceInput => ({
-  name: source.name,
-  kind: source.kind,
-  enabled: source.enabled,
-  autoAnalyze: source.autoAnalyze,
-});
-
 export function Sources() {
-  const { snapshot, local, mutate, busy, confirm, notify } = useAssistant();
-  const [sourceEditor, setSourceEditor] = useState<Source | 'new' | null>(null);
-  const [importSource, setImportSource] = useState<Source | null>(null);
-  const [observationEditor, setObservationEditor] = useState<Observation | 'new' | null>(null);
-  const [offset, setOffset] = useState(0);
-  const [records, setRecords] = useState<{ items: Observation[]; total: number }>({
-    items: snapshot.observations,
-    total: snapshot.observationCount,
-  });
-  useEffect(() => {
-    let active = true;
-    void client
-      .call('observations.list', { offset, limit: 20 })
-      .then((value) => {
-        if (active) setRecords(value);
-      })
-      .catch((error) => {
-        if (active) notify(String(error), true);
-      });
-    return () => {
-      active = false;
-    };
-  }, [offset, snapshot]);
+  const {
+    sourceKinds,
+    supportsImport,
+    syncSources,
+    toggleSource,
+    deleteSource,
+    analyzePending,
+    deleteObservation,
+    snapshot,
+    local,
+    busy,
+    sourceEditor,
+    setSourceEditor,
+    importSource,
+    setImportSource,
+    observationEditor,
+    setObservationEditor,
+    offset,
+    setOffset,
+    records,
+  } = useSourcesViewModel();
   return (
     <>
       <PageTitle
         eyebrow="CONNECTED TO YOUR EVERYDAY"
-        title="从日常里，收集线索。"
+        title="信息来源"
         description="连接对话与应用记录，保留每条记忆的来处。"
         actions={
           <>
-            <button
-              className="button secondary"
-              disabled={busy}
-              onClick={() => void mutate(syncLocal, '本机同步完成')}
-            >
+            <button className="button secondary" disabled={busy} onClick={syncSources}>
               <RefreshCw size={16} /> 同步本机
             </button>
             <button className="button primary" onClick={() => setSourceEditor('new')}>
@@ -141,8 +115,7 @@ export function Sources() {
                 <button
                   className="text-button"
                   disabled={
-                    !source.enabled ||
-                    (source.kind !== 'manual' && !defaultImportRegistry.has(source.kind))
+                    !source.enabled || (source.kind !== 'manual' && !supportsImport(source.kind))
                   }
                   onClick={() =>
                     source.kind === 'manual' ? setObservationEditor('new') : setImportSource(source)
@@ -151,7 +124,7 @@ export function Sources() {
                   <Upload size={15} />
                   {source.kind === 'manual'
                     ? '添加记录'
-                    : defaultImportRegistry.has(source.kind)
+                    : supportsImport(source.kind)
                       ? '导入文件'
                       : '由适配器上传'}
                 </button>
@@ -161,18 +134,7 @@ export function Sources() {
                     title={source.enabled ? '暂停采集' : '恢复采集'}
                     aria-label={`${source.enabled ? '暂停' : '启用'} ${source.name}`}
                     disabled={busy}
-                    onClick={() =>
-                      void mutate(
-                        () =>
-                          client.call('sources.update', {
-                            ...sourceInput(source),
-                            id: source.id,
-                            revision: source.revision,
-                            enabled: !source.enabled,
-                          }),
-                        source.enabled ? '来源已暂停' : '来源已启用',
-                      )
-                    }
+                    onClick={() => void toggleSource(source)}
                   >
                     {source.enabled ? <Pause size={15} /> : <Play size={15} />}
                   </button>
@@ -186,17 +148,7 @@ export function Sources() {
                   <button
                     className="icon-button danger-text"
                     aria-label={`删除来源 ${source.name}`}
-                    onClick={() =>
-                      confirm(
-                        '删除此来源及其原始记录？',
-                        '关联的个人资料会标记为需要重新核对，原始记录将被删除且不会因再次同步自动恢复。',
-                        () =>
-                          client.call('sources.delete', {
-                            id: source.id,
-                            revision: source.revision,
-                          }),
-                      )
-                    }
+                    onClick={() => void deleteSource(source)}
                   >
                     <Trash2 size={15} />
                   </button>
@@ -228,9 +180,7 @@ export function Sources() {
           <button
             className="button primary small-button"
             disabled={busy || !snapshot.pendingAnalysis || !snapshot.system.aiConfigured}
-            onClick={() =>
-              void mutate(() => client.call('analysis.run', {}), '分析完成，候选资料已生成')
-            }
+            onClick={analyzePending}
           >
             <Sparkles size={15} /> {busy ? '处理中…' : `分析信息 (${snapshot.pendingAnalysis})`}
           </button>
@@ -320,17 +270,7 @@ export function Sources() {
                           <button
                             className="icon-button danger-text"
                             aria-label={`删除记录 ${record.externalId}`}
-                            onClick={() =>
-                              confirm(
-                                '删除这条原始记录？',
-                                '关联资料会被标记为依据已变更，暂时不再用于个性化服务。',
-                                () =>
-                                  client.call('observations.delete', {
-                                    id: record.id,
-                                    revision: record.revision,
-                                  }),
-                              )
-                            }
+                            onClick={() => void deleteObservation(record)}
                           >
                             <Trash2 size={15} />
                           </button>
@@ -389,24 +329,10 @@ export function Sources() {
 }
 
 function SourceEditor({ source, onClose }: { source?: Source; onClose: () => void }) {
-  const { mutate, busy } = useAssistant();
-  const [form, setForm] = useState<SourceInput>(
-    source ? sourceInput(source) : { name: '', kind: 'codex', enabled: true, autoAnalyze: false },
-  );
-  const [id, setId] = useState(source?.id ?? `source-${crypto.randomUUID().slice(0, 8)}`);
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (
-      await mutate(
-        () =>
-          source
-            ? client.call('sources.update', { ...form, id, revision: source.revision })
-            : client.call('sources.create', { ...form, id }),
-        '信息来源已保存',
-      )
-    )
-      onClose();
-  };
+  const { sourceKinds, busy, form, setForm, id, setId, submit } = useSourceEditorViewModel({
+    source,
+    onClose,
+  });
   return (
     <Modal
       title={source ? '编辑信息来源' : '添加一个信息来源'}
@@ -493,28 +419,11 @@ function SourceEditor({ source, onClose }: { source?: Source; onClose: () => voi
 }
 
 function ImportDialog({ source, onClose }: { source: Source; onClose: () => void }) {
-  const { mutate, busy, notify } = useAssistant();
-  const [preview, setPreview] = useState<ParseResult | null>(null);
-  const [filename, setFilename] = useState('');
-  const [error, setError] = useState('');
-  const selectionSequence = useRef(0);
-  const choose = async (file?: File) => {
-    if (!file) return;
-    const sequence = ++selectionSequence.current;
-    setPreview(null);
-    setError('');
-    setFilename(file.name);
-    try {
-      if (file.size > 20 * 1024 * 1024) throw new Error('文件超过 20 MiB，请拆分后导入');
-      const result = parseImport(source.kind, await file.text(), file.name.replace(/\.jsonl$/, ''));
-      if (sequence !== selectionSequence.current) return;
-      if (!result.observations.length) throw new Error('没有找到可导入的消息，请检查格式');
-      setPreview(result);
-    } catch (error) {
-      if (sequence !== selectionSequence.current) return;
-      setError(error instanceof Error ? error.message : String(error));
-    }
-  };
+  const { sourceKinds, uploadImport, busy, preview, filename, error, choose } =
+    useImportDialogViewModel({
+      source,
+      onClose,
+    });
   return (
     <Modal
       title={`导入到「${source.name}」`}
@@ -563,23 +472,7 @@ function ImportDialog({ source, onClose }: { source: Source; onClose: () => void
           <button className="button secondary" onClick={onClose}>
             取消
           </button>
-          <button
-            className="button primary"
-            disabled={!preview || busy}
-            onClick={async () => {
-              if (!preview) return;
-              let message = '';
-              if (
-                await mutate(async () => {
-                  const result = await uploadObservations(client, source.id, preview.observations);
-                  message = `已新增 ${result.created} 条，更新 ${result.updated} 条，跳过 ${result.skipped} 条`;
-                }, '导入完成')
-              ) {
-                notify(message);
-                onClose();
-              }
-            }}
-          >
+          <button className="button primary" disabled={!preview || busy} onClick={uploadImport}>
             {busy ? '正在上传…' : '确认上传'}
             <ArrowRight size={15} />
           </button>
@@ -596,58 +489,8 @@ function ObservationEditor({
   observation?: Observation;
   onClose: () => void;
 }) {
-  const { snapshot, mutate, busy, notify } = useAssistant();
-  const [sourceId, setSourceId] = useState(
-    observation?.sourceId ?? snapshot.sources.find((source) => source.enabled)?.id ?? '',
-  );
-  const [form, setForm] = useState<ObservationInput>(
-    observation
-      ? {
-          externalId: observation.externalId,
-          kind: observation.kind,
-          role: observation.role,
-          content: observation.content,
-          occurredAt: observation.occurredAt,
-          metadata: observation.metadata,
-        }
-      : {
-          externalId: crypto.randomUUID(),
-          kind: 'note',
-          role: 'user',
-          content: '',
-          occurredAt: new Date().toISOString(),
-          metadata: {},
-        },
-  );
-  const [metadata, setMetadata] = useState(JSON.stringify(form.metadata, null, 2));
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    let parsed: ObservationInput['metadata'];
-    try {
-      parsed = JSON.parse(metadata);
-    } catch {
-      notify('元数据必须是有效的 JSON 对象', true);
-      return;
-    }
-    const { externalId, ...content } = { ...form, metadata: parsed };
-    if (
-      await mutate(
-        () =>
-          observation
-            ? client.call('observations.update', {
-                ...content,
-                id: observation.id,
-                revision: observation.revision,
-              })
-            : client.call('observations.import', {
-                sourceId,
-                observations: [{ ...content, externalId }],
-              }),
-        '原始记录已保存',
-      )
-    )
-      onClose();
-  };
+  const { snapshot, busy, sourceId, setSourceId, form, setForm, metadata, setMetadata, submit } =
+    useObservationEditorViewModel({ observation, onClose });
   return (
     <Modal
       title={observation ? '编辑原始记录' : '添加一条手记'}

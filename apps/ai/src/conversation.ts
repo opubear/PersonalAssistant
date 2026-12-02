@@ -1,0 +1,44 @@
+export interface AgentImage {
+  path: string;
+  mimeType: string;
+}
+
+export interface AgentPrompt {
+  text: string;
+  images?: AgentImage[];
+  includeBasePrompt?: boolean;
+  reportsProgress?: boolean;
+  responseFormat?: 'json';
+  signal?: AbortSignal;
+  history?: { question: string; contextVersion: string };
+}
+
+export interface AgentInteraction {
+  title: string;
+  detail: string;
+  choices: { id: string; title: string }[];
+  acceptsText: boolean;
+  initialText?: string;
+}
+
+export interface AgentAnswer {
+  kind: 'choice' | 'text' | 'cancelled';
+  value?: string;
+}
+
+export interface Conversation {
+  onInteractionPending?: (waiting: boolean) => void;
+  start(): Promise<void>;
+  respond(prompt: AgentPrompt): Promise<string>;
+  stop(): void;
+  close(): Promise<void>;
+}
+
+export interface ManagedConversation extends Conversation {
+  readonly provider: string;
+  readonly supportsImages: boolean;
+  onInteraction?: (interaction: AgentInteraction, answer: (value: AgentAnswer) => void) => void;
+  onProgress?: (text: string) => void;
+  onDisconnect?: (error: Error) => void;
+  onClosed?: () => void;
+}

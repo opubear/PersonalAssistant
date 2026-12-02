@@ -1,5 +1,5 @@
 #pragma once
-#include "backend_client.h"
+#include "viewmodels/memory_view_model.h"
 #include <QWidget>
 #include <QJsonArray>
 
@@ -12,14 +12,15 @@ class ImagePreview;
 
 class MemoryPanel final : public QWidget {
     Q_OBJECT
-public:
-    explicit MemoryPanel(BackendClient *client, QWidget *parent = nullptr);
+  public:
+    explicit MemoryPanel(MemoryViewModel *viewModel, QWidget *parent = nullptr);
     void initialize(const QJsonObject &state);
     void addFromSource(const QJsonObject &source);
     void refreshLocal();
-signals:
+  signals:
     void message(const QString &text);
-private:
+
+  private:
     void refreshServer();
     void populate(QTreeWidget *tree, const QJsonArray &items, bool local);
     void showSelected();
@@ -33,7 +34,7 @@ private:
     void failure(const QString &error);
     QJsonObject selected() const;
     bool localSelected() const;
-    BackendClient *client_;
+    MemoryViewModel *viewModel_;
     QTabWidget *tabs_;
     QTreeWidget *local_, *server_;
     QLabel *location_, *serverStatus_;
@@ -41,5 +42,5 @@ private:
     QPlainTextEdit *detail_;
     QPushButton *edit_, *remove_, *upload_, *original_;
     QJsonObject serverSettings_;
-    int localRevision_ = 0, serverRevision_ = 0, selectionRevision_ = 0;
+    void renderState();
 };

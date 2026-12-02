@@ -1,5 +1,41 @@
 # 验证记录
 
+## 2026-11-22 UI 重构、MVVM 与外观模式
+
+桌面与网页界面更新为统一的深蓝 / 青绿色视觉系统，支持浅色、深色与跟随系统（默认）。Qt 的界面状态和命令进入独立 Qt Core `qiyi_presentation` 库；React 页面、编辑器与操作进入各自的 ViewModel，视图不再直接调用客户端、同步或导入适配器。分层入口见 [界面架构](ui-architecture.md)。
+
+本轮在 Ubuntu / Qt 6.10.2 完成：
+
+- `NODE_USE_ENV_PROXY=0 ENV_FILE=/dev/null MCP_ENV_FILE=/dev/null npm run check`：类型检查、103 项测试、生产构建和独立包消费检查全部通过。关闭的是测试进程的环境代理，不修改用户代理设置。
+- CMake Release 构建通过；CTest 的 `presentation_viewmodels`、`qt_frontend`、`linux_platform` 三组测试全部通过。
+- 15 项真实 Node 服务接口测试全部通过。Qt 使用临时目录、合成原件、模拟 Agent 与临时本机服务器验证保存、选择、搜索、分析状态、权限回应、记忆编辑、预览后上传和退出清理。
+- 新增主题状态机测试覆盖系统变化、手动覆盖、重新跟随、偏好恢复、浏览器跨标签同步和存储不可用。Qt 实际切换整个窗口的明暗配色，确认输入草稿保留；独立 ViewModel 测试覆盖过期响应、重复提交、会话切换与原件预览失败。
+- 已检查 Qt 浅色、深色和窄窗口设置界面的渲染截图。当前会话没有可用浏览器，网页未完成真实浏览器视口 / 点击验收；真实系统明暗通知及 macOS 外观未做实机验证。
+
+截图协议回归中的临时目录清理原先早于截图回执的异步落盘，可能产生测试结束后的拒绝。本轮让测试等待两份完成回执后再清理，未修改资料服务业务代码。测试未调用在线模型、采集真实屏幕或上传用户资料。
+
+## 2026-11-22 Linux 移除 Swift 构建与运行依赖
+
+桌面资料库、独立概述、持久问答、Codex/Pi/dsh 协议和会话清理迁至 `apps/capture/src`，两端共用 Node 服务。Linux 只启动 Qt/X11/portal 原生辅助程序，`qiyi-capture-service` 改为 Node 服务启动器；macOS 额外使用只提供系统接口的 `qiyi-native-service`。旧 Swift 业务库保留兼容性测试，桌面产品不再运行该业务实现。
+
+当前 Ubuntu 26.04 环境未配置 PATH 中的 Swift。将 `QIYI_SWIFT_EXECUTABLE` 指向不存在的路径后，直接运行 `./build-desktop.sh` 成功。另在 PATH 中放置调用即失败的 `swift`、`swiftc`、`xcrun` 命令桩，运行 `./test-desktop.sh` 通过：类型检查、96 项 Node 测试、生产构建、11 项真实 Node 服务接口测试、15 项 Qt 交互测试与 12 项 Linux 原生平台测试。Linux CI 增加同样的 Swift 命令桩检查。
+
+新增验证覆盖旧 Swift version-1 索引与概述的无迁移读取、损坏索引不覆盖、原件路径约束、概述重做失败保留旧结果、固定 X11 截图目标、取消后等待原生进程退出、Wayland 不查询 XWayland、Codex 临时会话与明确审批、dsh 图片能力、原生 macOS RPC 适配和快捷键截图直接归档。原有服务接口测试验证临时读图与持久会话隔离、数据重启持久化、配置独立保存和两个 Agent 退出清理。
+
+验证使用临时目录、模拟 Agent、私有 D-Bus 与虚拟 X11 桌面，没有采集真实屏幕或调用在线模型。macOS 原生 helper 与应用打包改动已纳入 macOS CI，本轮没有 macOS 实机验证。
+
+## 2026-11-21 macOS / Linux 平台抽象
+
+验证环境：Ubuntu 26.04.1、Node.js 24.18.0、Swift 6.4.3、Qt 6.10.2、GCC 15.2。Swift 工具链在临时目录中，通过 `QIYI_SWIFT_EXECUTABLE` 指定；没有修改系统安装或 shell 配置。
+
+类型检查、86 项 Node 测试、49 项 Swift 测试、11 项真实服务接口测试、15 项 Qt 界面测试和 12 项 Linux 平台测试通过。完整 `build-desktop.sh` Release 构建通过，生成 `.local/qt/Qiyi`、`qiyi-capture-service` 与 `qiyi-linux-platform`。最终修改另外复核了 8 项平台相关 Swift 测试，以及使用 Release 服务的 Qt 交互测试。
+
+新增验证覆盖服务对注入平台的权限/截图/快捷键分发，截图归档链路，X11 聚焦目标固定、子窗口定位、窗口消失、快捷键冲突与退出后释放，Wayland host Registry 应用身份、只读状态查询、不覆盖已有桌面登记文件、系统选择器取消、portal 响应先于方法返回的时序、快捷键绑定与 portal 断连。X11 使用 Xvfb，portal 使用私有 D-Bus 和模拟系统服务，XDG 文件写入临时目录；没有截取真实屏幕、申请真实系统权限或调用在线模型。
+
+本机代理曾使既有 HTTP MCP Host 校验测试得到 503；在本次测试环境中关闭代理后 86 项 Node 测试全部通过。既有截图存储测试原先比较带不同目录标记的 URL，本轮改为比较标准化文件路径以消除 Linux Foundation 的尾斜杠差异，保留目录一致性校验。
+
+macOS 的现有 ScreenCaptureKit、权限和快捷键实现已接入统一接口，并新增 macOS/Linux 桌面 CI；本轮没有在 macOS 实机运行这些检查，也未手动验证真实 Wayland 选择器和授权界面。
+
 ## 2026-11-17 桌面读图与持久问答分离
 
 执行 `./test-desktop.sh` 通过：TypeScript 类型检查与 86 项 Node 测试、45 项 Swift 测试、11 项真实服务接口测试及 Qt 交互回归（12 项，含初始化与清理）。测试使用临时资料库、合成 PNG 和本地模拟 Agent，不调用真实模型或上传用户资料。

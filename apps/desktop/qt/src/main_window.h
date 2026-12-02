@@ -1,8 +1,9 @@
 #pragma once
 #include "backend_client.h"
+#include "viewmodels/desktop_view_model.h"
+#include "viewmodels/memory_view_model.h"
 #include <QMainWindow>
 #include <QPointer>
-#include <QJsonArray>
 
 class QComboBox;
 class QDialog;
@@ -20,16 +21,21 @@ class ImagePreview;
 class QAction;
 class QSystemTrayIcon;
 
+// View: widget composition, rendering, native dialogs and window lifecycle only.
 class MainWindow final : public QMainWindow {
     Q_OBJECT
-public:
-    MainWindow(QString backend, QString directory, bool hotkey = true, QWidget *parent = nullptr, QStringList backendArguments = {});
+  public:
+    MainWindow(QString backend, QString directory, bool hotkey = true, QWidget *parent = nullptr,
+               QStringList backendArguments = {});
     void connectBackend();
-signals:
+  signals:
     void shutdownComplete();
-protected:
+
+  protected:
     void closeEvent(QCloseEvent *event) override;
-private:
+    void resizeEvent(QResizeEvent *event) override;
+
+  private:
     void buildInterface();
     void buildStatusTray();
     void updateBackgroundStatus();
@@ -37,59 +43,51 @@ private:
     QWidget *makeLibrary();
     QWidget *makeConversation();
     QWidget *makeSettings();
-    void initialize(const QJsonObject &state);
-    void handleEvent(const QString &name, const QJsonObject &data);
-    void refreshLibrary();
+    void initialize();
+    void renderState();
+    void renderLibrary();
+    void renderContent();
     void showSelected();
     void submitText(bool asQuestion);
     void importImages();
-    void summarizeSelected();
     void startAgent();
     void saveReaderSettings();
-    void showReaderState(const QJsonObject &state);
-    void setAgentState(const QString &state);
+    void renderReaderSettings();
     void showPermissions(const QJsonObject &permissions);
-    void captureLater();
+    void updateAnalysisStatus();
     void appendMessage(const QString &heading, const QString &text);
     void showFailure(const QString &message);
     void showInteraction(const QJsonObject &request);
     void cancelInteraction(const QString &id);
-    QString selectedID() const;
-    void filterLibrary();
-    void updateLibraryActions();
-    void updateProgress(const QString &text);
-    static QString sourceList(const QJsonArray &sources);
 
     BackendClient client_;
-    QString backend_, directory_, contentPath_, summaryPath_, activeState_ = "stopped";
-    QStringList backendArguments_;
+    DesktopViewModel viewModel_;
+    MemoryViewModel memoryViewModel_;
+    QString presentedReaderProblem_;
     QTabWidget *workspaceTabs_ = nullptr;
-    QWidget *settingsPanel_ = nullptr;
-    QStackedWidget *conversationStack_ = nullptr;
-    QStackedWidget *libraryStack_ = nullptr;
+    QWidget *settingsPanel_ = nullptr, *libraryPanel_ = nullptr;
+    QStackedWidget *conversationStack_ = nullptr, *libraryStack_ = nullptr;
     MemoryPanel *memories_ = nullptr;
-    QPushButton *remember_ = nullptr;
-    bool hotkey_, closing_ = false, ready_ = false, askPending_ = false, starting_ = false;
-    bool readerConfigured_ = false;
-    int libraryRevision_ = 0, contentRevision_ = 0;
+    QPushButton *remember_ = nullptr, *memoryNavigation_ = nullptr;
     QTreeWidget *library_ = nullptr;
-    QLineEdit *filter_ = nullptr, *executable_ = nullptr, *arguments_ = nullptr;
-    QComboBox *provider_ = nullptr;
-    QComboBox *readerProvider_ = nullptr, *readerEffort_ = nullptr;
-    QLineEdit *readerExecutable_ = nullptr, *readerArguments_ = nullptr;
+    QLineEdit *filter_ = nullptr, *executable_ = nullptr, *arguments_ = nullptr, *agentModel_ = nullptr;
+    QComboBox *provider_ = nullptr, *readerProvider_ = nullptr, *readerEffort_ = nullptr;
+    QLineEdit *readerExecutable_ = nullptr, *readerArguments_ = nullptr, *readerModel_ = nullptr;
     QPlainTextEdit *basePrompt_ = nullptr, *input_ = nullptr, *content_ = nullptr;
     QTextBrowser *transcript_ = nullptr;
     ImagePreview *image_ = nullptr;
     QLabel *summary_ = nullptr, *connection_ = nullptr, *agentStatus_ = nullptr, *permissionStatus_ = nullptr;
     QLabel *libraryCount_ = nullptr, *libraryEmpty_ = nullptr, *composerHint_ = nullptr;
-    QLabel *readerStatus_ = nullptr;
+    QLabel *voiceConnection_ = nullptr;
+    QLabel *readerStatus_ = nullptr, *analysisStatus_ = nullptr, *readerProblem_ = nullptr;
     QPlainTextEdit *progress_ = nullptr;
     QTabWidget *tabs_ = nullptr;
     QScrollArea *imageScroll_ = nullptr;
-    QPushButton *start_ = nullptr, *stop_ = nullptr, *ask_ = nullptr, *save_ = nullptr, *capture_ = nullptr, *reconnect_ = nullptr;
+    QPushButton *start_ = nullptr, *stop_ = nullptr, *ask_ = nullptr, *save_ = nullptr, *capture_ = nullptr,
+                *reconnect_ = nullptr;
+    QPushButton *voice_ = nullptr;
     QPushButton *accessibility_ = nullptr, *screenRecording_ = nullptr;
-    QPushButton *summarize_ = nullptr, *openOriginal_ = nullptr;
-    QPushButton *saveReader_ = nullptr, *openSummary_ = nullptr;
+    QPushButton *summarize_ = nullptr, *openOriginal_ = nullptr, *saveReader_ = nullptr, *openSummary_ = nullptr;
     QHash<QString, QPointer<QDialog>> interactions_;
     QSystemTrayIcon *statusTray_ = nullptr;
     QAction *backgroundStatus_ = nullptr, *backgroundAgent_ = nullptr, *backgroundQuit_ = nullptr;

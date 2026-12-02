@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
 #ifdef Q_OS_MACOS
     const auto assistantDirectory = QDir(appDirectory.filePath("../../.."));
     script = appDirectory.filePath("../Resources/desktop/main.js");
-    captureBackend = appDirectory.filePath("../Helpers/QiyiCaptureService.app/Contents/MacOS/qiyi-capture-service");
+    captureBackend = appDirectory.filePath("../Resources/desktop/capture-service");
 #else
     const auto assistantDirectory = QDir(appDirectory.filePath("../.."));
     script = assistantDirectory.filePath("dist/desktop/main.js");

@@ -1,31 +1,38 @@
-import { useState } from 'react';
 import {
+  Check,
+  Download,
+  FilePenLine,
+  Monitor,
+  Pencil,
+  Play,
   Plus,
   Sparkles,
-  Check,
-  X,
-  Pencil,
   Trash2,
-  Monitor,
-  FilePenLine,
-  Download,
-  Play,
+  X,
 } from 'lucide-react';
-import { type Job } from '@qiyi/contracts';
-import { useAssistant } from '../state.js';
-import { client, formatTime, syncLocal } from '../api.js';
 import { Empty, PageTitle, StatusBadge } from '../components.js';
+import { formatTime } from '../format.js';
+import { useActionsViewModel } from '../viewmodels/useActionsViewModel.js';
 import { JobEditor } from './JobEditor.js';
 
 export function Actions() {
-  const { snapshot, local, busy, mutate, confirm } = useAssistant();
-  const [editor, setEditor] = useState<Job | 'new' | null>(null);
-  const devicesWithTools = snapshot.devices.filter((device) => device.tools.length);
+  const {
+    syncTools,
+    approveJob,
+    cancelJob,
+    deleteJob,
+    snapshot,
+    local,
+    busy,
+    editor,
+    setEditor,
+    devicesWithTools,
+  } = useActionsViewModel();
   return (
     <>
       <PageTitle
         eyebrow="A HELPING HAND"
-        title="把记忆，变成行动。"
+        title="行动任务"
         description="让本机工具接手一些小事。查看参数、批准执行，每一步都有记录。"
         actions={
           <button
@@ -45,11 +52,7 @@ export function Actions() {
         <h2>
           可用工具 <span>LOCAL CAPABILITIES</span>
         </h2>
-        <button
-          className="text-button"
-          disabled={busy}
-          onClick={() => void mutate(syncLocal, '本机工具状态已更新')}
-        >
+        <button className="text-button" disabled={busy} onClick={syncTools}>
           <Play size={14} /> 同步并执行已批准任务
         </button>
       </div>
@@ -122,17 +125,7 @@ export function Actions() {
                     <button
                       className="button primary small-button"
                       disabled={busy}
-                      onClick={() =>
-                        void mutate(
-                          () =>
-                            client.call('jobs.decide', {
-                              id: job.id,
-                              revision: job.revision,
-                              decision: 'approve',
-                            }),
-                          '已批准，指定设备将在下次同步时执行',
-                        )
-                      }
+                      onClick={() => void approveJob(job)}
                     >
                       <Check size={15} /> 批准执行
                     </button>
@@ -148,17 +141,7 @@ export function Actions() {
                   <button
                     className="text-button"
                     disabled={busy}
-                    onClick={() =>
-                      void mutate(
-                        () =>
-                          client.call('jobs.decide', {
-                            id: job.id,
-                            revision: job.revision,
-                            decision: 'cancel',
-                          }),
-                        '任务已取消',
-                      )
-                    }
+                    onClick={() => void cancelJob(job)}
                   >
                     <X size={15} /> 取消任务
                   </button>
@@ -167,13 +150,7 @@ export function Actions() {
                   <button
                     className="icon-button danger-text job-delete"
                     aria-label={`删除任务 ${job.title}`}
-                    onClick={() =>
-                      confirm(
-                        '删除这条行动记录？',
-                        '删除记录不会撤销已经完成的本机操作或移除输出文件。',
-                        () => client.call('jobs.delete', { id: job.id, revision: job.revision }),
-                      )
-                    }
+                    onClick={() => void deleteJob(job)}
                   >
                     <Trash2 size={15} />
                   </button>

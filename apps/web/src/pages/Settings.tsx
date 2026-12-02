@@ -1,57 +1,46 @@
-import { useEffect, useState, type FormEvent } from 'react';
 import {
-  Copy,
-  Download,
-  Search,
-  Check,
-  Monitor,
-  ShieldCheck,
-  Cpu,
-  Wifi,
-  Trash2,
-  LockKeyhole,
   ArrowRight,
+  Check,
+  Copy,
+  Cpu,
+  Download,
   FileJson,
+  LockKeyhole,
+  Monitor,
   RefreshCw,
+  Search,
+  ShieldCheck,
+  Trash2,
+  Wifi,
 } from 'lucide-react';
-import type { ContextResult, ProfileInput } from '@qiyi/contracts';
-import { useAssistant } from '../state.js';
-import { client, download, formatTime, syncLocal } from '../api.js';
 import { Empty, PageTitle, StatusBadge } from '../components.js';
+import { formatTime } from '../format.js';
+import { ThemePicker } from '../ThemePicker.js';
+import { useContextPageViewModel } from '../viewmodels/useContextPageViewModel.js';
+import { useSettingsViewModel } from '../viewmodels/useSettingsViewModel.js';
 
 export function ContextPage() {
-  const { snapshot, notify } = useAssistant();
-  const [query, setQuery] = useState('');
-  const [context, setContext] = useState<ContextResult | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const generate = async (search: string) => {
-    setLoading(true);
-    try {
-      setContext(await client.call('context.get', { query: search, limit: 50 }));
-    } catch (error) {
-      notify(String(error), true);
-    } finally {
-      setLoading(false);
-    }
-  };
-  useEffect(() => {
-    void generate('');
-  }, []);
+  const {
+    exportContext,
+    copyContext,
+    memoryCount,
+    query,
+    setQuery,
+    context,
+    canGenerate,
+    loading,
+    error,
+    copied,
+    generate,
+  } = useContextPageViewModel();
   return (
     <>
       <PageTitle
         eyebrow="TAKE YOUR MEMORY WITH YOU"
-        title="让新的对话，也熟悉你。"
+        title="共享上下文"
         description="把已确认的个人资料整理成上下文，带给你喜欢的 AI 工具。"
         actions={
-          <button
-            className="button secondary"
-            disabled={!context}
-            onClick={() =>
-              context && download('personal-context.md', context.markdown, 'text/markdown')
-            }
-          >
+          <button className="button secondary" disabled={!context} onClick={exportContext}>
             <Download size={16} /> 导出 Markdown
           </button>
         }
@@ -69,7 +58,7 @@ export function ContextPage() {
             className="context-search"
             onSubmit={(event) => {
               event.preventDefault();
-              void generate(query);
+              generate();
             }}
           >
             <div className="search">
@@ -81,34 +70,25 @@ export function ContextPage() {
                 onChange={(event) => setQuery(event.target.value)}
               />
             </div>
-            <button className="button secondary small-button" disabled={loading}>
+            <button className="button secondary small-button" disabled={!canGenerate}>
               生成 <ArrowRight size={14} />
             </button>
           </form>
           <textarea
             className="context-output"
             aria-label="生成的个人上下文"
+            aria-busy={loading}
             readOnly
-            value={context?.markdown ?? '正在生成…'}
+            value={
+              context?.markdown ??
+              (loading ? '正在生成…' : `生成失败，暂无有效上下文。请重试。\n${error ?? ''}`)
+            }
           />
           <div className="context-bottom">
             <span>
               <LockKeyhole size={13} /> 未确认与依据失效的资料不会出现
             </span>
-            <button
-              className="button primary"
-              disabled={!context}
-              onClick={async () => {
-                if (!context) return;
-                try {
-                  await navigator.clipboard.writeText(context.markdown);
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 2000);
-                } catch {
-                  notify('无法访问剪贴板，请选择文本复制或导出文件', true);
-                }
-              }}
-            >
+            <button className="button primary" disabled={!context} onClick={copyContext}>
               {copied ? <Check size={16} /> : <Copy size={16} />}
               {copied ? '已复制' : '复制上下文'}
             </button>
@@ -127,15 +107,7 @@ export function ContextPage() {
             <p>适配器可调用 context.get 接口按关键词获取资料；也可通过「自动行动」保存到本机。</p>
           </div>
           <p className="context-count">
-            你的空间目前有{' '}
-            <strong>
-              {
-                snapshot.memories.filter(
-                  (memory) => memory.status === 'confirmed' && !memory.evidenceStale,
-                ).length
-              }
-            </strong>{' '}
-            条可用记忆。
+            你的空间目前有 <strong>{memoryCount}</strong> 条可用记忆。
           </p>
         </aside>
       </div>
@@ -144,29 +116,32 @@ export function ContextPage() {
 }
 
 export function Settings() {
-  const { snapshot, local, mutate, busy, confirm } = useAssistant();
-  const { profile } = snapshot;
-  const [form, setForm] = useState<ProfileInput>({
-    name: profile.name,
-    bio: profile.bio,
-    locale: profile.locale,
-    timezone: profile.timezone,
-  });
-  const [revision, setRevision] = useState(profile.revision);
-  const saveProfile = async (event: FormEvent) => {
-    event.preventDefault();
-    await mutate(async () => {
-      const saved = await client.call('profile.update', { ...form, revision });
-      setRevision(saved.revision);
-    }, '个人信息已保存');
-  };
+  const {
+    syncAdapter,
+    exportData,
+    deleteDevice,
+    deleteAnalysis,
+    snapshot,
+    local,
+    busy,
+    form,
+    setForm,
+    saveProfile,
+  } = useSettingsViewModel();
   return (
     <>
       <PageTitle
         eyebrow="MAKE IT YOURS"
-        title="你的空间，你的规则。"
+        title="偏好与设置"
         description="管理个人信息、连接状态和数据。"
       />
+      <section className="panel appearance-panel">
+        <div>
+          <h2>外观模式</h2>
+          <p>默认跟随系统，自动切换日间与夜间外观。设置仅保存在此设备。</p>
+        </div>
+        <ThemePicker />
+      </section>
       <div className="settings-grid">
         <section className="panel settings-panel">
           <div className="section-heading">
@@ -265,7 +240,7 @@ export function Settings() {
               className="icon-button"
               aria-label="同步适配器"
               disabled={busy}
-              onClick={() => void mutate(syncLocal, '本机同步完成')}
+              onClick={syncAdapter}
             >
               <RefreshCw size={16} />
             </button>
@@ -286,16 +261,7 @@ export function Settings() {
             <p>导出个人资料、来源、原始记录、设备与任务记录。完整数据库备份请按部署文档操作。</p>
           </div>
         </div>
-        <button
-          className="button secondary"
-          disabled={busy}
-          onClick={() =>
-            void mutate(async () => {
-              const data = await client.call('data.export', {});
-              download('qiyi-personal-data.json', JSON.stringify(data, null, 2));
-            }, '数据已导出')
-          }
-        >
+        <button className="button secondary" disabled={busy} onClick={exportData}>
           <Download size={16} /> 导出全部信息
         </button>
       </section>
@@ -319,13 +285,7 @@ export function Settings() {
                 <button
                   className="icon-button danger-text"
                   aria-label={`移除设备 ${device.id}`}
-                  onClick={() =>
-                    confirm(
-                      '移除设备记录？',
-                      '请先停止该设备上的后台服务，否则它会在下次连接时重新注册。未完成任务会阻止移除。',
-                      () => client.call('devices.delete', { id: device.id }),
-                    )
-                  }
+                  onClick={() => void deleteDevice(device)}
                 >
                   <Trash2 size={15} />
                 </button>
@@ -355,13 +315,7 @@ export function Settings() {
                   className="icon-button danger-text"
                   disabled={run.status === 'running'}
                   aria-label={`删除分析记录 ${run.id}`}
-                  onClick={() =>
-                    confirm(
-                      '删除分析记录？',
-                      '仅删除本次分析的运行记录，原始信息和个人资料会保留。',
-                      () => client.call('analysis.delete', { id: run.id }),
-                    )
-                  }
+                  onClick={() => void deleteAnalysis(run)}
                 >
                   <Trash2 size={15} />
                 </button>

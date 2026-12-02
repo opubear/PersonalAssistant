@@ -2,7 +2,7 @@
 #include <QJsonDocument>
 #include <QTimer>
 
-BackendClient::BackendClient(QObject *parent) : QObject(parent) {
+BackendClient::BackendClient(QObject *parent) : BackendGateway(parent) {
     connect(&process_, &QProcess::readyReadStandardOutput, this, &BackendClient::consume);
     connect(&process_, &QProcess::readyReadStandardError, this, [this] {
         diagnostics_ += process_.readAllStandardError();

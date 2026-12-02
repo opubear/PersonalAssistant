@@ -2,6 +2,9 @@
 #include "memory_panel.h"
 #include "image_preview.h"
 #include "ui_theme.h"
+#include "viewmodels/theme_view_model.h"
+#include <QButtonGroup>
+#include <QTabBar>
 #include <QAction>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -39,11 +42,6 @@
 #include <QVBoxLayout>
 
 namespace {
-QString defaultArguments(const QString &provider) {
-    if (provider == "pi") return R"(["--mode","rpc"])";
-    if (provider == "dsh") return R"(["--profile","acp"])";
-    return R"(["app-server"])";
-}
 QLabel *wrapped(const QString &text) {
     auto *label = new QLabel(text);
     label->setWordWrap(true);
@@ -51,30 +49,18 @@ QLabel *wrapped(const QString &text) {
     return label;
 }
 
-QJsonObject launchConfiguration(const QString &provider, const QString &executable, const QString &arguments,
-                                const QString &prompt, QString &error) {
-    QJsonParseError parseError;
-    const auto document = QJsonDocument::fromJson(arguments.toUtf8(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isArray()) {
-        error = "启动参数必须是 JSON 字符串数组。"; return {};
-    }
-    for (const auto &value : document.array()) if (!value.isString()) {
-        error = "启动参数中的每一项都必须是字符串。"; return {};
-    }
-    if (executable.trimmed().isEmpty()) { error = "请填写启动程序。"; return {}; }
-    return {{"provider", provider}, {"executable", executable.trimmed()},
-            {"arguments", document.array()}, {"basePrompt", prompt}};
-}
-
 // Keep native selection and keyboard behavior while giving each source a readable second line.
 class LibraryItemDelegate final : public QStyledItemDelegate {
-public:
+  public:
     using QStyledItemDelegate::QStyledItemDelegate;
     QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override {
         return {QStyledItemDelegate::sizeHint(option, index).width(), 66};
     }
     void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override {
-        if (index.column() == 0) { QStyledItemDelegate::paint(painter, option, index); return; }
+        if (index.column() == 0) {
+            QStyledItemDelegate::paint(painter, option, index);
+            return;
+        }
         QStyleOptionViewItem background(option);
         initStyleOption(&background, index);
         background.text.clear();
@@ -85,43 +71,57 @@ public:
         auto font = option.font;
         font.setWeight(QFont::Medium);
         painter->setFont(font);
-        painter->setPen(QColor("#304c3d"));
+        painter->setPen(
+            option.palette.color(option.state & QStyle::State_Selected ? QPalette::HighlightedText : QPalette::Text));
         painter->drawText(rect, Qt::AlignLeft | Qt::AlignTop,
                           QFontMetrics(font).elidedText(index.data().toString(), Qt::ElideRight, rect.width()));
-        font.setPixelSize(11);
+        font.setPixelSize(12);
         font.setWeight(QFont::Normal);
         painter->setFont(font);
-        painter->setPen(QColor("#7a8d80"));
-        painter->drawText(rect, Qt::AlignLeft | Qt::AlignBottom,
-                          QFontMetrics(font).elidedText(index.data(Qt::UserRole + 1).toString(), Qt::ElideRight, rect.width()));
+        painter->setPen(option.palette.color(QPalette::PlaceholderText));
+        painter->drawText(
+            rect, Qt::AlignLeft | Qt::AlignBottom,
+            QFontMetrics(font).elidedText(index.data(Qt::UserRole + 1).toString(), Qt::ElideRight, rect.width()));
         painter->restore();
     }
 };
-}
+} // namespace
 
 MainWindow::MainWindow(QString backend, QString directory, bool hotkey, QWidget *parent, QStringList backendArguments)
-    : QMainWindow(parent), client_(this), backend_(std::move(backend)), directory_(std::move(directory)), backendArguments_(std::move(backendArguments)), hotkey_(hotkey) {
-    setWindowTitle("栖忆个人助手 · 截图、资料与记忆");
-    resize(1280, 820);
+    : QMainWindow(parent), client_(this),
+      viewModel_(client_, std::move(backend), std::move(directory), hotkey, std::move(backendArguments), this),
+      memoryViewModel_(client_, this) {
+    setWindowTitle("栖忆 · 个人记忆工作台");
+    resize(1360, 880);
     setMinimumSize(980, 700);
     buildInterface();
     buildStatusTray();
-    connect(&client_, &BackendClient::connected, this, &MainWindow::initialize);
-    connect(&client_, &BackendClient::eventReceived, this, &MainWindow::handleEvent);
-    connect(&client_, &BackendClient::disconnected, this, [this](const QString &error) {
-        ready_ = false;
-        connection_->setText("后端未连接");
-        QiyiUi::setStatusTone(connection_, "warning");
-        reconnect_->setEnabled(true);
-        capture_->setEnabled(false);
-        save_->setEnabled(false);
-        saveReader_->setEnabled(false);
-        setAgentState("stopped");
-        const auto ids = interactions_.keys();
-        for (const auto &id : ids) cancelInteraction(id);
-        if (!closing_) showFailure(error);
+    connect(&viewModel_, &DesktopViewModel::initialized, this, &MainWindow::initialize);
+    connect(&viewModel_, &DesktopViewModel::stateChanged, this, &MainWindow::renderState);
+    connect(&viewModel_, &DesktopViewModel::libraryChanged, this, &MainWindow::renderLibrary);
+    connect(&viewModel_, &DesktopViewModel::contentChanged, this, &MainWindow::renderContent);
+    connect(&viewModel_, &DesktopViewModel::readerConfigurationChanged, this, &MainWindow::renderReaderSettings);
+    connect(&viewModel_, &DesktopViewModel::message, this, &MainWindow::appendMessage);
+    connect(&viewModel_, &DesktopViewModel::failure, this, &MainWindow::showFailure);
+    connect(&viewModel_, &DesktopViewModel::notice, this,
+            [this](const QString &text) { statusBar()->showMessage(text); });
+    connect(&viewModel_, &DesktopViewModel::textAccepted, this, [this](const QString &text) {
+        if (input_->toPlainText() == text)
+            input_->clear();
     });
-    connect(&client_, &BackendClient::stopped, this, [this] { if (closing_) close(); });
+    connect(&viewModel_, &DesktopViewModel::sourceForMemory, this, [this](const QJsonObject &source) {
+        memoryNavigation_->click();
+        memories_->addFromSource(source);
+    });
+    connect(&viewModel_, &DesktopViewModel::interactionRequested, this, &MainWindow::showInteraction);
+    connect(&viewModel_, &DesktopViewModel::interactionCancelled, this, &MainWindow::cancelInteraction);
+    connect(&viewModel_, &DesktopViewModel::captureVisibilityChanged, this,
+            [this](bool visible) { setVisible(visible); });
+    connect(&viewModel_, &DesktopViewModel::stopped, this, [this] {
+        if (viewModel_.state().closing)
+            close();
+    });
+    renderState();
 }
 
 void MainWindow::buildStatusTray() {
@@ -158,22 +158,26 @@ void MainWindow::buildStatusTray() {
     connect(backgroundQuit_, &QAction::triggered, this, [this] { close(); });
     statusTray_->setContextMenu(menu);
     connect(statusTray_, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
-        if (reason == QSystemTrayIcon::DoubleClick) showMainWindow();
+        if (reason == QSystemTrayIcon::DoubleClick)
+            showMainWindow();
     });
     updateBackgroundStatus();
-    if (QSystemTrayIcon::isSystemTrayAvailable()) statusTray_->show();
+    if (QSystemTrayIcon::isSystemTrayAvailable())
+        statusTray_->show();
 }
 
 void MainWindow::updateBackgroundStatus() {
-    backgroundStatus_->setText(closing_ ? "后台：正在停止…" : "后台：" + connection_->text());
+    backgroundStatus_->setText(viewModel_.state().closing ? "后台：正在停止…" : "后台：" + connection_->text());
     backgroundAgent_->setText(agentStatus_->text());
-    backgroundQuit_->setEnabled(!closing_);
+    backgroundQuit_->setEnabled(!viewModel_.state().closing);
     statusTray_->setToolTip("栖忆个人助手\n" + backgroundStatus_->text() + "\n" + backgroundAgent_->text());
 }
 
 void MainWindow::showMainWindow() {
-    if (isMinimized()) showNormal();
-    else show();
+    if (isMinimized())
+        showNormal();
+    else
+        show();
     raise();
     activateWindow();
 }
@@ -181,65 +185,107 @@ void MainWindow::showMainWindow() {
 void MainWindow::buildInterface() {
     auto *shell = new QWidget;
     shell->setObjectName("appShell");
-    auto *layout = new QVBoxLayout(shell);
-    layout->setContentsMargins(24, 20, 24, 4);
-    layout->setSpacing(20);
-    auto *toolbar = new QHBoxLayout;
-    toolbar->setSpacing(12);
+    auto *root = new QHBoxLayout(shell);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+    auto *navigation = new QFrame;
+    navigation->setObjectName("navigation");
+    navigation->setFixedWidth(158);
+    auto *rail = new QVBoxLayout(navigation);
+    rail->setContentsMargins(14, 24, 14, 18);
+    rail->setSpacing(12);
+    auto *brand = new QHBoxLayout;
     auto *mark = new QLabel("栖");
     mark->setObjectName("brandMark");
     mark->setAlignment(Qt::AlignCenter);
-    mark->setFixedSize(40, 40);
-    toolbar->addWidget(mark);
-    auto *brand = new QVBoxLayout;
-    brand->setSpacing(2);
-    auto *title = new QLabel("栖忆");
+    mark->setFixedSize(42, 42);
+    brand->addWidget(mark);
+    auto *name = new QLabel("栖忆");
+    name->setProperty("role", "heading");
+    brand->addWidget(name);
+    brand->addStretch();
+    rail->addLayout(brand);
+    auto *tagline = wrapped("个人记忆工作台");
+    tagline->setProperty("role", "muted");
+    rail->addWidget(tagline);
+    rail->addSpacing(24);
+    auto *group = new QButtonGroup(this);
+    group->setExclusive(true);
+    const auto nav = [&](const QString &label, const QString &id) {
+        auto *button = new QPushButton(label);
+        button->setObjectName(id);
+        button->setCheckable(true);
+        button->setProperty("nav", true);
+        group->addButton(button);
+        rail->addWidget(button);
+        return button;
+    };
+    auto *libraryNav = nav("▤   资料工作台", "libraryNavigation");
+    libraryNav->setChecked(true);
+    auto *chatNav = nav("◌   资料问答", "chatNavigation");
+    memoryNavigation_ = nav("◇   个人记忆", "memoryNavigation");
+    memoryNavigation_->setEnabled(false);
+    rail->addStretch();
+    auto *privacy = wrapped("保存在本机\n分享前由你确认");
+    privacy->setProperty("role", "muted");
+    rail->addWidget(privacy);
+    auto *settings = new QPushButton("偏好与设置");
+    settings->setObjectName("settingsToggle");
+    settings->setProperty("quiet", true);
+    settings->setCheckable(true);
+    rail->addWidget(settings);
+    root->addWidget(navigation);
+    auto *workspace = new QVBoxLayout;
+    workspace->setContentsMargins(22, 20, 22, 4);
+    workspace->setSpacing(18);
+    root->addLayout(workspace, 1);
+    auto *toolbar = new QHBoxLayout;
+    auto *titles = new QVBoxLayout;
+    titles->setSpacing(5);
+    auto *title = new QLabel("把片刻，留作记忆");
     title->setProperty("role", "title");
-    auto *subtitle = new QLabel("收集片刻，积累理解");
+    titles->addWidget(title);
+    auto *subtitle = wrapped("收集资料、连接想法，让下一次对话更了解你。");
     subtitle->setProperty("role", "muted");
-    brand->addWidget(title); brand->addWidget(subtitle);
-    toolbar->addLayout(brand);
-    toolbar->addStretch();
+    titles->addWidget(subtitle);
+    toolbar->addLayout(titles, 1);
     connection_ = new QLabel("正在连接后端…");
     connection_->setObjectName("backendStatus");
-    connection_->setToolTip("资料库和个人记忆保存在本机。");
     connection_->setProperty("tone", "neutral");
-    toolbar->addWidget(connection_, 0, Qt::AlignVCenter);
+    toolbar->addWidget(connection_);
     capture_ = new QPushButton("截取窗口 · 3 秒");
     capture_->setObjectName("captureButton");
     capture_->setProperty("primary", true);
     capture_->setEnabled(false);
-    capture_->setToolTip("窗口会暂时隐藏，请切换到目标窗口。也可以随时按 Control + Option + S。");
-    connect(capture_, &QPushButton::clicked, this, &MainWindow::captureLater);
+    connect(capture_, &QPushButton::clicked, &viewModel_, &DesktopViewModel::capture);
     toolbar->addWidget(capture_);
-    auto *settings = new QPushButton("设置");
-    settings->setObjectName("settingsToggle");
-    settings->setProperty("quiet", true);
-    settings->setCheckable(true);
-    toolbar->addWidget(settings);
-    layout->addLayout(toolbar);
-
-    auto *root = new QWidget;
-    auto *workspace = new QHBoxLayout(root);
-    workspace->setContentsMargins(0, 0, 0, 0);
+    workspace->addLayout(toolbar);
     auto *splitter = new QSplitter;
     splitter->setObjectName("librarySplitter");
     splitter->setChildrenCollapsible(false);
     splitter->setHandleWidth(14);
-    splitter->addWidget(makeLibrary());
+    libraryPanel_ = makeLibrary();
+    splitter->addWidget(libraryPanel_);
     splitter->addWidget(makeConversation());
-    splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 1);
-    splitter->setSizes({300, 900});
-    workspace->addWidget(splitter);
+    splitter->setSizes({280, 800});
     workspaceTabs_ = new QTabWidget;
     workspaceTabs_->setObjectName("workspaceTabs");
-    workspaceTabs_->addTab(root, "资料与对话");
-    memories_ = new MemoryPanel(&client_);
+    workspaceTabs_->tabBar()->hide();
+    workspaceTabs_->addTab(splitter, "资料与对话");
+    memories_ = new MemoryPanel(&memoryViewModel_);
     workspaceTabs_->addTab(memories_, "个人记忆");
-    workspaceTabs_->setTabVisible(1, false);
     connect(memories_, &MemoryPanel::message, this, &MainWindow::showFailure);
-
+    connect(libraryNav, &QPushButton::clicked, this, [this] {
+        workspaceTabs_->setCurrentIndex(0);
+        tabs_->setCurrentIndex(1);
+    });
+    connect(chatNav, &QPushButton::clicked, this, [this] {
+        workspaceTabs_->setCurrentIndex(0);
+        tabs_->setCurrentIndex(0);
+        input_->setFocus();
+    });
+    connect(memoryNavigation_, &QPushButton::clicked, this, [this] { workspaceTabs_->setCurrentIndex(1); });
     auto *body = new QSplitter;
     body->setObjectName("workspaceSplitter");
     body->setChildrenCollapsible(false);
@@ -248,15 +294,16 @@ void MainWindow::buildInterface() {
     settingsPanel_ = makeSettings();
     body->addWidget(settingsPanel_);
     body->setStretchFactor(0, 1);
-    body->setStretchFactor(1, 0);
     settingsPanel_->hide();
     connect(settings, &QPushButton::toggled, this, [this, body](bool visible) {
         settingsPanel_->setVisible(visible);
-        if (visible) body->setSizes({qMax(600, body->width() - 324), 310});
+        libraryPanel_->setVisible(!visible || width() >= 1320);
+        if (visible)
+            body->setSizes({qMax(350, body->width() - 310), 310});
     });
-    layout->addWidget(body, 1);
+    workspace->addWidget(body, 1);
     setCentralWidget(shell);
-    statusBar()->showMessage("本地资料库  ·  ⌃⌥S 截取窗口  ·  记忆上传前需手动确认");
+    statusBar()->showMessage("本地资料库  ·  资料与记忆由你掌握");
 }
 
 QWidget *MainWindow::makeLibrary() {
@@ -277,14 +324,14 @@ QWidget *MainWindow::makeLibrary() {
     auto *refresh = new QPushButton("刷新");
     refresh->setProperty("quiet", true);
     refresh->setToolTip("刷新本地资料库");
-    connect(refresh, &QPushButton::clicked, this, &MainWindow::refreshLibrary);
+    connect(refresh, &QPushButton::clicked, this, [this] { viewModel_.refreshLibrary(); });
     header->addWidget(refresh);
     layout->addLayout(header);
     filter_ = new QLineEdit;
     filter_->setPlaceholderText("搜索资料或来源…");
     filter_->setClearButtonEnabled(true);
     filter_->setObjectName("libraryFilter");
-    connect(filter_, &QLineEdit::textChanged, this, &MainWindow::filterLibrary);
+    connect(filter_, &QLineEdit::textChanged, this, [this](const QString &query) { viewModel_.setQuery(query); });
     layout->addWidget(filter_);
     library_ = new QTreeWidget;
     library_->setObjectName("libraryList");
@@ -314,22 +361,15 @@ QWidget *MainWindow::makeLibrary() {
     summarize_ = new QPushButton("生成资料概述");
     summarize_->setObjectName("summarizeButton");
     summarize_->setEnabled(false);
-    summarize_->setToolTip("选择资料并保存临时读图设置后，可生成或重试概述；无需启动持久 Agent。");
-    connect(summarize_, &QPushButton::clicked, this, &MainWindow::summarizeSelected);
+    summarize_->setToolTip("截图或导入后自动生成概述；此按钮用于处理历史资料或重新生成概述。");
+    connect(summarize_, &QPushButton::clicked, this, [this] { viewModel_.summarizeSelected(); });
     layout->addWidget(import);
     layout->addWidget(summarize_);
     remember_ = new QPushButton("整理为个人记忆…");
     remember_->setObjectName("rememberSourceButton");
     remember_->setEnabled(false);
     remember_->hide();
-    connect(remember_, &QPushButton::clicked, this, [this] {
-        const auto id = selectedID();
-        if (id.isEmpty()) { showFailure("请先选择一条资料。"); return; }
-        client_.request("library/content", {{"id", id}}, [this](const QJsonValue &value, const QString &error) {
-            if (!error.isEmpty()) { showFailure(error); return; }
-            workspaceTabs_->setCurrentIndex(1); memories_->addFromSource(value.toObject());
-        });
-    });
+    connect(remember_, &QPushButton::clicked, &viewModel_, &DesktopViewModel::prepareMemory);
     layout->addWidget(remember_);
     readerStatus_ = wrapped("临时读图尚未配置");
     readerStatus_->setObjectName("readerStatus");
@@ -372,9 +412,7 @@ QWidget *MainWindow::makeConversation() {
     stop_->setProperty("quiet", true);
     stop_->setEnabled(false);
     stop_->hide();
-    connect(stop_, &QPushButton::clicked, this, [this] {
-        client_.request("agent/stop", {}, [this](const QJsonValue &, const QString &error) { if (!error.isEmpty()) showFailure(error); });
-    });
+    connect(stop_, &QPushButton::clicked, this, [this] { viewModel_.stopAgent(); });
     sessionLayout->addWidget(stop_);
     cardLayout->addWidget(session);
     tabs_ = new QTabWidget;
@@ -412,14 +450,25 @@ QWidget *MainWindow::makeConversation() {
     transcript_->setObjectName("transcript");
     transcript_->setOpenLinks(false);
     transcript_->setOpenExternalLinks(false);
-    transcript_->document()->setDefaultStyleSheet("p { line-height: 155%; margin-top: 7px; margin-bottom: 16px; } hr { color: #e3eae4; }");
+    transcript_->document()->setDefaultStyleSheet(
+        "p { line-height: 155%; margin-top: 7px; margin-bottom: 16px; } hr { color: palette(mid); }");
     conversationStack_->addWidget(transcript_);
     tabs_->addTab(conversationStack_, "对话");
     auto *detail = new QWidget;
     auto *detailLayout = new QVBoxLayout(detail);
     detailLayout->setContentsMargins(18, 18, 18, 14);
     detailLayout->setSpacing(12);
+    analysisStatus_ = wrapped("");
+    analysisStatus_->setObjectName("analysisStatus");
+    analysisStatus_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    analysisStatus_->hide();
+    detailLayout->addWidget(analysisStatus_);
+    auto *analysisTimer = new QTimer(this);
+    analysisTimer->setInterval(1000);
+    connect(analysisTimer, &QTimer::timeout, this, &MainWindow::updateAnalysisStatus);
+    analysisTimer->start();
     summary_ = wrapped("选择左侧资料，查看概述和原始内容。");
+    summary_->setObjectName("sourceSummary");
     summary_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     detailLayout->addWidget(summary_);
     image_ = new ImagePreview;
@@ -437,16 +486,22 @@ QWidget *MainWindow::makeConversation() {
     openOriginal_ = new QPushButton("打开原始文件");
     openOriginal_->setEnabled(false);
     connect(openOriginal_, &QPushButton::clicked, this, [this] {
-        if (!contentPath_.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(contentPath_));
+        const auto path = viewModel_.content().value("path").toString();
+        if (!path.isEmpty())
+            QDesktopServices::openUrl(QUrl::fromLocalFile(path));
     });
     openSummary_ = new QPushButton("打开概述文件");
     openSummary_->setObjectName("openSummaryButton");
     openSummary_->setEnabled(false);
     connect(openSummary_, &QPushButton::clicked, this, [this] {
-        if (!summaryPath_.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(summaryPath_));
+        const auto path = viewModel_.content().value("summaryPath").toString();
+        if (!path.isEmpty())
+            QDesktopServices::openUrl(QUrl::fromLocalFile(path));
     });
     auto *files = new QHBoxLayout;
-    files->addStretch(); files->addWidget(openSummary_); files->addWidget(openOriginal_);
+    files->addStretch();
+    files->addWidget(openSummary_);
+    files->addWidget(openOriginal_);
     detailLayout->addLayout(files);
     tabs_->addTab(detail, "资料详情");
     cardLayout->addWidget(tabs_, 1);
@@ -468,7 +523,8 @@ QWidget *MainWindow::makeConversation() {
     input_->setFixedHeight(76);
     composerLayout->addWidget(input_);
     auto *buttons = new QHBoxLayout;
-    composerHint_ = wrapped("启动 Agent 后可提问；文本可随时保存");
+    composerHint_ = wrapped("启动 Agent 后可发送文字提问，语音查库时会自动启动");
+    composerHint_->setObjectName("composerHint");
     composerHint_->setProperty("role", "muted");
     buttons->addWidget(composerHint_, 1);
     save_ = new QPushButton("保存为资料");
@@ -488,7 +544,19 @@ QWidget *MainWindow::makeConversation() {
     auto *sendKeypad = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Enter), input_);
     sendKeypad->setContext(Qt::WidgetWithChildrenShortcut);
     connect(sendKeypad, &QShortcut::activated, ask_, &QPushButton::click);
-    buttons->addWidget(save_); buttons->addWidget(ask_);
+    voice_ = new QPushButton("语音对话");
+    voice_->setObjectName("voiceButton");
+    voice_->setVisible(false);
+    voice_->setToolTip("检测到人声后连接 OpenAI，并发送个人记忆与近期资料的文字节选。可说“看这张图”或“看看当前窗口”。");
+    connect(voice_, &QPushButton::clicked, &viewModel_, &DesktopViewModel::toggleVoice);
+    voiceConnection_ = new QLabel("Disconnect");
+    voiceConnection_->setObjectName("voiceConnectionStatus");
+    voiceConnection_->setToolTip("云端语音连接状态");
+    voiceConnection_->hide();
+    buttons->addWidget(voiceConnection_);
+    buttons->addWidget(voice_);
+    buttons->addWidget(save_);
+    buttons->addWidget(ask_);
     composerLayout->addLayout(buttons);
     layout->addWidget(composer);
     return panel;
@@ -499,7 +567,7 @@ QWidget *MainWindow::makeSettings() {
     scroll->setObjectName("settingsPanel");
     scroll->setWidgetResizable(true);
     scroll->setMinimumWidth(290);
-    scroll->setMaximumWidth(360);
+    scroll->setMaximumWidth(340);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     auto *panel = new QWidget;
     auto *layout = new QVBoxLayout(panel);
@@ -508,6 +576,25 @@ QWidget *MainWindow::makeSettings() {
     auto *heading = new QLabel("偏好与连接");
     heading->setProperty("role", "heading");
     layout->addWidget(heading);
+    auto *appearance = new QGroupBox("外观");
+    auto *appearanceLayout = new QVBoxLayout(appearance);
+    auto *theme = new QComboBox;
+    theme->setObjectName("themeMode");
+    theme->addItem("跟随系统（默认）", static_cast<int>(ThemeViewModel::Mode::System));
+    theme->addItem("浅色", static_cast<int>(ThemeViewModel::Mode::Light));
+    theme->addItem("深色", static_cast<int>(ThemeViewModel::Mode::Dark));
+    theme->setCurrentIndex(theme->findData(static_cast<int>(QiyiUi::theme().mode())));
+    connect(theme, &QComboBox::currentIndexChanged, this,
+            [theme] { QiyiUi::theme().setMode(static_cast<ThemeViewModel::Mode>(theme->currentData().toInt())); });
+    connect(&QiyiUi::theme(), &ThemeViewModel::changed, theme, [theme] {
+        const QSignalBlocker blocker(theme);
+        theme->setCurrentIndex(theme->findData(static_cast<int>(QiyiUi::theme().mode())));
+    });
+    appearanceLayout->addWidget(theme);
+    auto *themeNote = wrapped("跟随系统会自动切换日间与夜间外观。选择会保存在此设备。");
+    themeNote->setProperty("role", "muted");
+    appearanceLayout->addWidget(themeNote);
+    layout->addWidget(appearance);
     auto *readerGroup = new QGroupBox("临时读图 Agent");
     auto *readerForm = new QFormLayout(readerGroup);
     readerForm->setRowWrapPolicy(QFormLayout::WrapAllRows);
@@ -515,27 +602,47 @@ QWidget *MainWindow::makeSettings() {
     readerForm->setVerticalSpacing(10);
     readerProvider_ = new QComboBox;
     readerProvider_->setObjectName("readerProvider");
-    readerProvider_->addItems({"codex", "pi", "dsh"});
+    readerProvider_->addItems({"codex", "openai", "deepseek", "pi", "dsh"});
     readerExecutable_ = new QLineEdit("codex");
     readerExecutable_->setObjectName("readerExecutable");
-    readerArguments_ = new QLineEdit(defaultArguments("codex"));
+    readerArguments_ = new QLineEdit(DesktopViewModel::defaultArguments("codex"));
     readerArguments_->setObjectName("readerArguments");
+    readerModel_ = new QLineEdit("gpt-6-luna");
+    readerModel_->setObjectName("readerModel");
+    readerModel_->setPlaceholderText("留空使用默认模型");
     readerEffort_ = new QComboBox;
     readerEffort_->setObjectName("readerReasoningEffort");
-    readerEffort_->addItem("跟随模型默认", "");
-    for (const auto &effort : {"low", "medium", "high", "xhigh", "max", "ultra"}) readerEffort_->addItem(effort, effort);
+    for (const auto &effort : {"low", "medium", "high", "xhigh", "max", "ultra"})
+        readerEffort_->addItem(QString(effort) == "medium" ? "中等（medium）" : effort, effort);
+    readerEffort_->setCurrentIndex(readerEffort_->findData("medium"));
     readerEffort_->setToolTip("仅用于临时读图 Codex；可用等级取决于模型，不影响持久 Agent。");
     connect(readerProvider_, &QComboBox::currentTextChanged, this, [this](const QString &name) {
-        readerExecutable_->setText(name); readerArguments_->setText(defaultArguments(name));
+        const bool api = DesktopViewModel::usesApi(name);
+        readerExecutable_->setEnabled(!api);
+        readerArguments_->setEnabled(!api);
+        readerExecutable_->setText(api ? QString{} : name);
+        readerArguments_->setText(DesktopViewModel::defaultArguments(name));
+        readerModel_->setEnabled(name == "codex" || api);
+        readerModel_->setText(name == "codex" ? "gpt-6-luna" : "");
+        if (name == "codex") {
+            readerEffort_->setCurrentIndex(readerEffort_->findData("medium"));
+        }
         readerEffort_->setEnabled(name == "codex");
     });
     readerForm->addRow("读图使用的 Agent", readerProvider_);
     readerForm->addRow("启动程序", readerExecutable_);
     readerForm->addRow("启动参数（JSON 数组）", readerArguments_);
+    readerForm->addRow("读图模型", readerModel_);
     readerForm->addRow("思考深度（Codex）", readerEffort_);
-    auto *readerNote = wrapped("每份资料启动一次临时会话，只发送固定提示词和原件。输出写入概述文件后退出，不进入持久对话。");
+    auto *readerNote = wrapped("默认使用 Codex Luna，中等思考强度。截图或导入后自动生成概述，无需先保存设置或启动 "
+                               "Agent。工具不可用时可在这里修改。");
     readerNote->setProperty("role", "muted");
     readerForm->addRow(readerNote);
+    readerProblem_ = wrapped("");
+    readerProblem_->setObjectName("readerProblem");
+    QiyiUi::setStatusTone(readerProblem_, "warning");
+    readerProblem_->hide();
+    readerForm->addRow(readerProblem_);
     saveReader_ = new QPushButton("保存读图设置");
     saveReader_->setObjectName("saveReaderSettingsButton");
     saveReader_->setEnabled(false);
@@ -549,43 +656,50 @@ QWidget *MainWindow::makeSettings() {
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     form->setRowWrapPolicy(QFormLayout::WrapAllRows);
     provider_ = new QComboBox;
-    provider_->addItems({"codex", "pi", "dsh"});
+    provider_->addItems({"codex", "openai", "deepseek", "pi", "dsh"});
     executable_ = new QLineEdit("codex");
-    arguments_ = new QLineEdit(defaultArguments("codex"));
+    arguments_ = new QLineEdit(DesktopViewModel::defaultArguments("codex"));
+    agentModel_ = new QLineEdit;
+    agentModel_->setPlaceholderText("留空使用默认模型");
     basePrompt_ = new QPlainTextEdit;
     basePrompt_->setFixedHeight(115);
     basePrompt_->setPlaceholderText("填写希望 agent 始终遵循的基础提示词…");
     connect(provider_, &QComboBox::currentTextChanged, this, [this](const QString &name) {
-        executable_->setText(name); arguments_->setText(defaultArguments(name));
+        const bool api = DesktopViewModel::usesApi(name);
+        executable_->setEnabled(!api);
+        arguments_->setEnabled(!api);
+        agentModel_->setEnabled(api || name == "codex");
+        agentModel_->clear();
+        executable_->setText(api ? QString{} : name);
+        arguments_->setText(DesktopViewModel::defaultArguments(name));
     });
     form->addRow("使用的 Agent", provider_);
     form->addRow("启动程序", executable_);
     form->addRow("启动参数（JSON 数组）", arguments_);
+    form->addRow("模型", agentModel_);
     form->addRow("基础提示词", basePrompt_);
-    auto *agentNote = wrapped("启动新会话时生效。提问时优先查阅概述，仅在需要细节时读取原件。AI 处理使用各自 Agent 配置的模型服务。");
+    auto *agentNote =
+        wrapped("启动新会话时生效。提问时优先查阅概述，仅在需要细节时读取原件。AI 处理使用各自 Agent 配置的模型服务。");
     agentNote->setProperty("role", "muted");
     form->addRow(agentNote);
     layout->addWidget(group);
     auto *permissions = new QGroupBox("截图与连接");
     auto *controls = new QVBoxLayout(permissions);
     permissionStatus_ = wrapped("正在读取权限…");
+    permissionStatus_->setObjectName("permissionStatus");
     controls->addWidget(permissionStatus_);
     accessibility_ = new QPushButton("授权辅助功能…");
     screenRecording_ = new QPushButton("授权屏幕录制…");
-    for (auto pair : {qMakePair(accessibility_, QString("accessibility")), qMakePair(screenRecording_, QString("screenCapture"))}) {
-        connect(pair.first, &QPushButton::clicked, this, [this, kind = pair.second] {
-            client_.request("permissions/request", {{"kind", kind}}, [this](const QJsonValue &value, const QString &error) {
-                if (!error.isEmpty()) showFailure(error); else showPermissions(value.toObject());
-            });
-        });
+    accessibility_->setObjectName("accessibilityPermissionButton");
+    screenRecording_->setObjectName("screenCapturePermissionButton");
+    for (auto pair :
+         {qMakePair(accessibility_, QString("accessibility")), qMakePair(screenRecording_, QString("screenCapture"))}) {
+        connect(pair.first, &QPushButton::clicked, this,
+                [this, kind = pair.second] { viewModel_.requestPermissions(kind); });
         controls->addWidget(pair.first);
     }
     auto *refresh = new QPushButton("刷新权限状态");
-    connect(refresh, &QPushButton::clicked, this, [this] {
-        client_.request("permissions/status", {}, [this](const QJsonValue &value, const QString &error) {
-            if (!error.isEmpty()) showFailure(error); else showPermissions(value.toObject());
-        });
-    });
+    connect(refresh, &QPushButton::clicked, this, [this] { viewModel_.requestPermissions(); });
     controls->addWidget(refresh);
     reconnect_ = new QPushButton("重新连接后端");
     reconnect_->setEnabled(false);
@@ -594,315 +708,267 @@ QWidget *MainWindow::makeSettings() {
     layout->addWidget(permissions);
     auto *folder = new QPushButton("打开本地资料文件夹");
     folder->setProperty("quiet", true);
-    connect(folder, &QPushButton::clicked, this, [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(directory_)); });
+    connect(folder, &QPushButton::clicked, this,
+            [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(viewModel_.directory())); });
     layout->addWidget(folder);
     layout->addStretch();
     scroll->setWidget(panel);
     return scroll;
 }
 
-void MainWindow::connectBackend() {
-    connection_->setText("正在连接后端…");
-    QiyiUi::setStatusTone(connection_, "neutral");
-    updateBackgroundStatus();
-    reconnect_->setEnabled(false);
-    client_.start(backend_, directory_, hotkey_, backendArguments_);
-}
-
-void MainWindow::initialize(const QJsonObject &state) {
-    ready_ = true;
-    if (state.contains("assistant")) {
-        setWindowTitle("栖忆个人助手 · 截图、资料与记忆");
-        workspaceTabs_->setTabVisible(1, true); remember_->show();
-        memories_->initialize(state.value("assistant").toObject());
-    }
-    connection_->setText("后端已连接");
-    QiyiUi::setStatusTone(connection_, "success");
-    directory_ = state.value("directory").toString(directory_);
-    const auto config = state.value("configuration").toObject();
+void MainWindow::connectBackend() { viewModel_.connectBackend(); }
+void MainWindow::initialize() {
+    const auto &state = viewModel_.state();
+    memoryNavigation_->setEnabled(state.hasAssistant);
+    remember_->setVisible(state.hasAssistant);
+    if (state.hasAssistant)
+        memories_->initialize(state.assistant);
+    const auto config = state.configuration;
     const QSignalBlocker blocker(provider_);
     provider_->setCurrentText(config.value("provider").toString("codex"));
-    executable_->setText(config.value("executable").toString());
-    arguments_->setText(QString::fromUtf8(QJsonDocument(config.value("arguments").toArray()).toJson(QJsonDocument::Compact)));
+    executable_->setText(config.value("executable").toString("codex"));
+    arguments_->setText(
+        QString::fromUtf8(QJsonDocument(config.value("arguments").toArray()).toJson(QJsonDocument::Compact)));
+    const bool api = DesktopViewModel::usesApi(provider_->currentText());
+    executable_->setEnabled(!api);
+    arguments_->setEnabled(!api);
+    agentModel_->setEnabled(api || provider_->currentText() == "codex");
+    agentModel_->setText(config.value("model").toString());
     basePrompt_->setPlainText(config.value("basePrompt").toString());
-    showReaderState(state.value("reader").toObject());
-    saveReader_->setEnabled(true);
-    save_->setEnabled(true);
-    setAgentState("stopped");
-    showPermissions(state.value("permissions").toObject());
-    refreshLibrary();
 }
-
-void MainWindow::refreshLibrary() {
-    if (!ready_) return;
-    const auto revision = ++libraryRevision_;
-    client_.request("library/list", {}, [this, revision](const QJsonValue &value, const QString &error) {
-        if (revision != libraryRevision_) return;
-        if (!error.isEmpty()) { showFailure(error); return; }
-        const auto selection = selectedID();
-        const QSignalBlocker blocker(library_);
-        library_->clear();
-        auto records = value.toArray();
-        for (auto it = records.constEnd(); it != records.constBegin();) {
-            const auto record = (*--it).toObject();
-            const auto state = record.value("state").toString();
-            auto *item = new QTreeWidgetItem(library_, {state == "ready" ? "已整理" : state == "failed" ? "失败" : "待概述",
-                                                      record.value("summary").toString(record.value("source").toString())});
-            item->setData(0, Qt::UserRole, record.value("id").toString());
-            item->setData(1, Qt::UserRole, record.value("source").toString());
-            const auto date = QDateTime::fromString(record.value("createdAt").toString(), Qt::ISODate).toLocalTime();
-            const auto source = record.value("source").toString();
-            item->setData(1, Qt::UserRole + 1, source + (date.isValid() ? " · " + date.toString("MM/dd HH:mm") : ""));
-            item->setForeground(0, QColor(state == "ready" ? "#438064" : state == "failed" ? "#ad6954" : "#9a875a"));
-            item->setToolTip(1, item->text(1));
-            if (record.value("id").toString() == selection) library_->setCurrentItem(item);
-        }
-        filterLibrary();
-        if (!selection.isEmpty()) {
-            const auto previousTab = tabs_->currentIndex();
-            showSelected();
-            tabs_->setCurrentIndex(previousTab);
-        }
-    });
-}
-
-QString MainWindow::selectedID() const {
-    const auto *item = library_->currentItem();
-    return item && !item->isHidden() ? item->data(0, Qt::UserRole).toString() : QString{};
-}
-
-void MainWindow::filterLibrary() {
-    const auto filter = filter_->text().trimmed();
-    int visible = 0;
-    for (int i = 0; i < library_->topLevelItemCount(); ++i) {
-        auto *item = library_->topLevelItem(i);
-        item->setHidden(!(item->text(1) + item->data(1, Qt::UserRole).toString()).contains(filter, Qt::CaseInsensitive));
-        if (!item->isHidden()) ++visible;
+void MainWindow::renderState() {
+    const auto &state = viewModel_.state();
+    connection_->setText(state.connection);
+    QiyiUi::setStatusTone(connection_, state.ready ? "success" : "neutral");
+    reconnect_->setEnabled(!state.ready && !state.closing);
+    save_->setEnabled(state.ready && !state.saving);
+    saveReader_->setEnabled(state.ready && !state.readerSaving);
+    agentStatus_->setText(state.agent == "ready"      ? "Agent 已就绪"
+                          : state.agent == "starting" ? "正在启动 Agent…"
+                                                      : "Agent 已停止");
+    QiyiUi::setStatusTone(agentStatus_, state.agent == "ready"      ? "success"
+                                        : state.agent == "starting" ? "warning"
+                                                                    : "neutral");
+    start_->setText(state.agent == "ready" ? "新建会话" : state.starting ? "正在启动…" : "启动 Agent");
+    start_->setEnabled(state.ready && !state.starting && !state.asking && state.agent != "starting");
+    stop_->setEnabled(state.ready && state.agent != "stopped");
+    stop_->setVisible(state.agent != "stopped");
+    const auto voiceState = state.voice.value("state").toString("stopped");
+    const bool voiceActive = voiceState != "stopped";
+    const QString voiceProvider = state.voice.value("strategy").toString() == "realtime" ? "OpenAI Realtime" : "GPT-Live";
+    const bool voiceSupported = state.voice.value("supported").toBool();
+    voice_->setVisible(voiceSupported);
+    voiceConnection_->setVisible(voiceSupported);
+    const auto cloudState = state.voice.value("cloudState").toString(voiceState == "listening" ? "active" : "disconnect");
+    const auto voiceProgress = state.voice.value("progress").toString();
+    QString voiceHint = voiceProgress == "replyAudioReceived" ? "已收到回复音频"
+                        : voiceProgress == "replyTranscribed" ? "已收到回复转写"
+                        : voiceProgress == "inputRecognized" ? "已收到你的语音转写"
+                        : voiceProgress == "audioSubmitted" ? "已提交语音，等待云端"
+                                                           : "等待人声";
+    const auto replyAudio = state.voice.value("replyAudio").toObject();
+    if (voiceProgress == "replyAudioReceived" && state.voice.value("outputSilenced").toBool()) {
+        voiceHint += " · 输出音量为 0 或已静音，请在通话时调整系统输出音量";
+    } else if (voiceProgress == "replyAudioReceived" && !replyAudio.isEmpty()) {
+        voiceHint += QString(" · %1 秒 · 峰值 %2 dBFS")
+                         .arg(replyAudio.value("durationMs").toDouble() / 1000, 0, 'f', 2)
+                         .arg(replyAudio.value("peakDbfs").toInt());
     }
-    const auto total = library_->topLevelItemCount();
-    libraryCount_->setText(filter.isEmpty() ? QString("%1 份").arg(total) : QString("%1 / %2 份").arg(visible).arg(total));
-    libraryEmpty_->setText(total == 0 ? "还没有资料\n截取一个窗口，或导入图片开始收集。" : "没有找到相关资料\n试试其他关键词，或清除搜索条件。");
-    libraryStack_->setCurrentWidget(visible == 0 ? static_cast<QWidget *>(libraryEmpty_) : library_);
-    updateLibraryActions();
+    voiceConnection_->setText(cloudState == "active" ? "Active" : cloudState == "standby" ? "Standby" : "Disconnect");
+    QiyiUi::setStatusTone(voiceConnection_, cloudState == "active" ? "success" : cloudState == "standby" ? "warning" : "neutral");
+    voice_->setEnabled(state.ready && !state.closing && !state.asking && voiceState != "stopping");
+    voice_->setText(voiceState == "stopping" ? "正在停止语音…"
+                    : voiceState == "starting" ? "取消启动"
+                    : voiceState == "connecting" ? "取消语音连接"
+                    : voiceActive ? "停止语音" : "语音对话");
+    ask_->setEnabled(state.ready && state.agent == "ready" && !state.asking && !voiceActive);
+    ask_->setText(state.asking ? "正在回复…" : "发送提问");
+    composerHint_->setText(voiceState == "waiting" ? "等待说话 · 麦克风仅在本机检测人声"
+                           : voiceState == "starting" ? "正在启动本地人声检测…"
+                           : voiceState == "listening" ? voiceProvider + " · " + voiceHint
+                           : voiceState == "connecting" ? "正在连接 " + voiceProvider + "…"
+                           : state.asking ? "正在查阅资料并生成回答…"
+                           : state.agent == "ready"
+                               ? QKeySequence(Qt::CTRL | Qt::Key_Return).toString(QKeySequence::NativeText) +
+                                     " 发送 · Enter 换行"
+                               : "启动 Agent 后可发送文字提问，语音查库时会自动启动");
+    remember_->setEnabled(state.ready && !viewModel_.selectedId().isEmpty());
+    summarize_->setEnabled(viewModel_.canSummarize());
+    summarize_->setText(viewModel_.summarizeLabel());
+    readerStatus_->setText(state.readerStatus);
+    progress_->setPlainText(state.progress);
+    progress_->setVisible(!state.progress.isEmpty());
+    readerProblem_->setVisible(!state.readerProblem.isEmpty());
+    if (!state.readerProblem.isEmpty() && !state.closing) {
+        readerProblem_->setText("自动读图未能完成：" + state.readerProblem +
+                                "\n检查启动程序、模型和登录状态。保存设置后会自动重试本次失败的资料。");
+        if (presentedReaderProblem_ != state.readerProblem)
+            findChild<QPushButton *>("settingsToggle")->setChecked(true);
+    }
+    presentedReaderProblem_ = state.readerProblem;
+    showPermissions(state.permissions);
+    updateAnalysisStatus();
+    updateBackgroundStatus();
 }
-
-void MainWindow::updateLibraryActions() {
-    const bool selected = ready_ && !selectedID().isEmpty();
-    remember_->setEnabled(selected);
-    summarize_->setEnabled(selected && readerConfigured_);
-    const auto *item = library_->currentItem();
-    summarize_->setText(item && item->text(0) == "失败" ? "重试资料概述" : item && item->text(0) == "已整理" ? "重新生成概述" : "生成资料概述");
+void MainWindow::renderLibrary() {
+    const QSignalBlocker blocker(library_);
+    library_->clear();
+    const auto records = viewModel_.visibleRecords();
+    for (const auto &value : viewModel_.records()) {
+        const auto record = value.toObject();
+        const auto stage = DesktopViewModel::stage(record);
+        auto *item =
+            new QTreeWidgetItem(library_, {DesktopViewModel::stageTitle(stage),
+                                           record.value("summary").toString(record.value("source").toString())});
+        item->setHidden(!viewModel_.matches(record));
+        item->setData(0, Qt::UserRole, record.value("id").toString());
+        item->setToolTip(0, record.value("analysis").toObject().value("message").toString());
+        const auto date = QDateTime::fromString(record.value("createdAt").toString(), Qt::ISODate).toLocalTime();
+        item->setData(1, Qt::UserRole + 1,
+                      record.value("source").toString() + (date.isValid() ? " · " + date.toString("MM/dd HH:mm") : ""));
+        item->setToolTip(1, item->text(1));
+        if (record.value("id").toString() == viewModel_.selectedId())
+            library_->setCurrentItem(item);
+    }
+    libraryCount_->setText(viewModel_.query().isEmpty()
+                               ? QString("%1 份").arg(viewModel_.records().size())
+                               : QString("%1 / %2 份").arg(records.size()).arg(viewModel_.records().size()));
+    libraryEmpty_->setText(viewModel_.records().isEmpty() ? "还没有资料\n截取窗口、导入图片，或保存一段文字。"
+                                                          : "没有找到相关资料\n试试其他关键词，或清除搜索条件。");
+    libraryStack_->setCurrentWidget(records.isEmpty() ? static_cast<QWidget *>(libraryEmpty_) : library_);
+    renderState();
 }
-
 void MainWindow::showSelected() {
-    const auto id = selectedID();
-    const auto revision = ++contentRevision_;
-    contentPath_.clear(); summaryPath_.clear(); content_->clear(); image_->clearPreview();
-    openOriginal_->setEnabled(false);
-    openSummary_->setEnabled(false);
-    updateLibraryActions();
-    if (id.isEmpty()) {
-        summary_->setText("选择左侧资料，查看概述和原始内容。");
-        imageScroll_->hide();
-        content_->show();
+    const auto *item = library_->currentItem();
+    viewModel_.selectSource(item ? item->data(0, Qt::UserRole).toString() : QString{});
+    if (item)
+        tabs_->setCurrentIndex(1);
+}
+void MainWindow::renderContent() {
+    const auto result = viewModel_.content(), item = result.value("item").toObject();
+    content_->clear();
+    image_->clearPreview();
+    openOriginal_->setEnabled(!result.value("path").toString().isEmpty());
+    openSummary_->setEnabled(!result.value("summaryPath").toString().isEmpty());
+    const bool isImage = item.value("kind").toString() == "image";
+    imageScroll_->setVisible(isImage);
+    image_->setVisible(isImage);
+    content_->setVisible(!isImage);
+    summary_->setText(result.isEmpty()
+                          ? viewModel_.selectedId().isEmpty() ? "选择资料，查看概述和原件。" : "正在读取资料…"
+                          : "资料概述\n" + item.value("summary").toString("概述生成后将显示在这里。"));
+    if (isImage) {
+        QImageReader reader(result.value("path").toString());
+        reader.setAutoTransform(true);
+        if (reader.size().isValid())
+            reader.setScaledSize(reader.size().scaled(1440, 840, Qt::KeepAspectRatio));
+        const auto image = reader.read();
+        if (image.isNull())
+            image_->setText("无法预览图片：" + reader.errorString());
+        else
+            image_->setPreview(QPixmap::fromImage(image));
+    } else
+        content_->setPlainText(result.value("text").toString());
+    updateAnalysisStatus();
+}
+void MainWindow::updateAnalysisStatus() {
+    analysisStatus_->setVisible(!viewModel_.selectedId().isEmpty());
+    if (!viewModel_.selectedId().isEmpty() && viewModel_.content().isEmpty()) {
+        analysisStatus_->setText("正在读取分析状态…");
+        QiyiUi::setStatusTone(analysisStatus_, "neutral");
         return;
     }
-    tabs_->setCurrentIndex(1);
-    summary_->setText("正在读取资料…");
-    client_.request("library/content", {{"id", id}}, [this, revision](const QJsonValue &value, const QString &error) {
-        if (revision != contentRevision_) return;
-        if (!error.isEmpty()) { showFailure(error); return; }
-        const auto result = value.toObject(), item = result.value("item").toObject();
-        contentPath_ = result.value("path").toString();
-        summaryPath_ = result.value("summaryPath").toString();
-        openSummary_->setEnabled(!summaryPath_.isEmpty());
-        openOriginal_->setEnabled(!contentPath_.isEmpty());
-        summary_->setToolTip("资料编号：" + item.value("id").toString());
-        summary_->setText("资料概述\n" + item.value("summary").toString("尚未生成概述。配置临时读图 Agent 后，可为此资料生成概述。") +
-                          (item.contains("error") ? "\n错误：" + item.value("error").toString() : ""));
-        const auto isImage = item.value("kind").toString() == "image";
-        imageScroll_->setVisible(isImage);
-        image_->setVisible(isImage); content_->setVisible(!isImage);
-        if (isImage) {
-            QImageReader reader(contentPath_);
-            reader.setAutoTransform(true);
-            if (reader.size().isValid()) reader.setScaledSize(reader.size().scaled(1440, 840, Qt::KeepAspectRatio));
-            const auto image = reader.read();
-            if (image.isNull()) image_->setText("无法预览图片：" + reader.errorString());
-            else image_->setPreview(QPixmap::fromImage(image));
-        } else content_->setPlainText(result.value("text").toString());
-    });
+    analysisStatus_->setText(viewModel_.analysisDescription());
+    const auto stage = DesktopViewModel::stage(viewModel_.selectedRecord());
+    QiyiUi::setStatusTone(analysisStatus_, stage == "completed" ? "success"
+                                           : stage == "failed" || stage == "interrupted" || stage == "waiting_input"
+                                               ? "warning"
+                                               : "neutral");
 }
-
-void MainWindow::submitText(bool asQuestion) {
-    const auto text = input_->toPlainText();
-    if (text.trimmed().isEmpty()) { showFailure("请先输入文本。"); return; }
-    if (asQuestion) {
-        askPending_ = true;
-        setAgentState(activeState_);
+void MainWindow::submitText(bool question) {
+    if (question) {
         tabs_->setCurrentIndex(0);
-        appendMessage("你", text);
-    } else save_->setEnabled(false);
-    client_.request(asQuestion ? "chat/ask" : "library/addText", {{"text", text}}, [this, asQuestion, text](const QJsonValue &value, const QString &error) {
-        if (asQuestion) { askPending_ = false; setAgentState(activeState_); updateProgress({}); }
-        else save_->setEnabled(ready_);
-        if (!error.isEmpty()) { showFailure(error); return; }
-        if (input_->toPlainText() == text) input_->clear();
-        if (asQuestion) {
-            const auto answer = value.toObject();
-            appendMessage("Agent", answer.value("response").toString() + "\n\n本轮查阅：\n" + sourceList(answer.value("sources").toArray()));
-        } else {
-            statusBar()->showMessage("文本已保存；已配置的临时 Agent 会独立生成概述。");
-            refreshLibrary();
-        }
-    });
+        viewModel_.ask(input_->toPlainText());
+    } else
+        viewModel_.saveText(input_->toPlainText());
 }
-
 void MainWindow::importImages() {
-    const auto paths = QFileDialog::getOpenFileNames(this, "导入资料图片", {}, "图片 (*.png *.jpg *.jpeg)");
-    for (const auto &path : paths) client_.request("library/addImage", {{"path", path}}, [this](const QJsonValue &, const QString &error) {
-        if (!error.isEmpty()) showFailure(error); else { statusBar()->showMessage("图片已保存。"); refreshLibrary(); }
-    });
+    viewModel_.importImages(QFileDialog::getOpenFileNames(this, "导入资料图片", {}, "图片 (*.png *.jpg *.jpeg)"));
 }
-
-void MainWindow::summarizeSelected() {
-    const auto id = selectedID();
-    if (id.isEmpty()) { showFailure("请先选择一条资料。"); return; }
-    const auto force = library_->currentItem()->text(0) == "已整理";
-    client_.request("library/summarize", {{"id", id}, {"force", force}}, [this](const QJsonValue &, const QString &error) {
-        if (!error.isEmpty()) showFailure(error); else { statusBar()->showMessage("概述已保存。"); refreshLibrary(); }
-    });
-}
-
 void MainWindow::startAgent() {
-    QString error;
-    const auto configuration = launchConfiguration(provider_->currentText(), executable_->text(), arguments_->text(), basePrompt_->toPlainText(), error);
-    if (!error.isEmpty()) { showFailure(error); return; }
-    starting_ = true;
-    setAgentState("starting");
-    client_.request("agent/start", {{"configuration", configuration}}, [this](const QJsonValue &, const QString &error) {
-        starting_ = false;
-        setAgentState(error.isEmpty() ? "ready" : "stopped");
-        if (!error.isEmpty()) showFailure(error); else appendMessage("会话", "持久 Agent 已就绪。提问时会查阅概述，并按需核对原件；截图由独立临时 Agent 处理。");
-    });
+    QJsonObject draft{{"provider", provider_->currentText()},
+                      {"executable", executable_->text()},
+                      {"arguments", arguments_->text()},
+                      {"basePrompt", basePrompt_->toPlainText()}};
+    const auto model = agentModel_->text().trimmed();
+    if (agentModel_->isEnabled() && !model.isEmpty())
+        draft.insert("model", model);
+    viewModel_.startAgent(draft);
 }
-
-void MainWindow::showReaderState(const QJsonObject &state) {
-    readerConfigured_ = state.value("configured").toBool();
-    const auto config = state.value("configuration").toObject();
+void MainWindow::saveReaderSettings() {
+    viewModel_.saveReader({{"provider", readerProvider_->currentText()},
+                           {"executable", readerExecutable_->text()},
+                           {"arguments", readerArguments_->text()},
+                           {"model", readerModel_->text().trimmed()},
+                           {"reasoningEffort", readerEffort_->currentData().toString()}});
+}
+void MainWindow::renderReaderSettings() {
+    const auto config = viewModel_.state().readerConfiguration;
     const QSignalBlocker blocker(readerProvider_);
     readerProvider_->setCurrentText(config.value("provider").toString("codex"));
     readerExecutable_->setText(config.value("executable").toString("codex"));
-    readerArguments_->setText(QString::fromUtf8(QJsonDocument(config.value("arguments").toArray()).toJson(QJsonDocument::Compact)));
-    const auto effort = config.value("reasoningEffort").toString();
-    if (readerEffort_->findData(effort) < 0) readerEffort_->addItem(effort, effort);
+    readerArguments_->setText(
+        QString::fromUtf8(QJsonDocument(config.value("arguments").toArray()).toJson(QJsonDocument::Compact)));
+    const bool api = DesktopViewModel::usesApi(readerProvider_->currentText());
+    readerExecutable_->setEnabled(!api);
+    readerArguments_->setEnabled(!api);
+    readerModel_->setText(config.value("model").toString(readerProvider_->currentText() == "codex" ? "gpt-6-luna" : ""));
+    readerModel_->setEnabled(readerProvider_->currentText() == "codex" || api);
+    const auto effort = config.value("reasoningEffort").toString("medium");
+    if (readerEffort_->findData(effort) < 0)
+        readerEffort_->addItem(effort, effort);
     readerEffort_->setCurrentIndex(readerEffort_->findData(effort));
     readerEffort_->setEnabled(readerProvider_->currentText() == "codex");
-    readerStatus_->setText(state.contains("error") ? "读图配置错误：" + state.value("error").toString()
-        : readerConfigured_ ? "临时读图已配置 · 截图后独立生成概述" : "临时读图尚未配置 · 资料仍可保存");
-    updateLibraryActions();
-}
-
-void MainWindow::saveReaderSettings() {
-    QString error;
-    auto configuration = launchConfiguration(readerProvider_->currentText(), readerExecutable_->text(), readerArguments_->text(), "", error);
-    if (!error.isEmpty()) { showFailure(error); return; }
-    if (readerProvider_->currentText() == "codex" && !readerEffort_->currentData().toString().isEmpty())
-        configuration.insert("reasoningEffort", readerEffort_->currentData().toString());
-    saveReader_->setEnabled(false);
-    client_.request("reader/configure", {{"configuration", configuration}}, [this](const QJsonValue &value, const QString &error) {
-        saveReader_->setEnabled(ready_);
-        if (!error.isEmpty()) { showFailure(error); return; }
-        showReaderState(value.toObject());
-        statusBar()->showMessage("临时读图设置已保存。后续截图独立处理，无需启动持久 Agent。");
-    });
-}
-
-void MainWindow::setAgentState(const QString &state) {
-    activeState_ = state;
-    agentStatus_->setText(state == "ready" ? "Agent 已就绪" : state == "starting" ? "正在启动 Agent…" : "Agent 已停止");
-    QiyiUi::setStatusTone(agentStatus_, state == "ready" ? "success" : state == "starting" ? "warning" : "neutral");
-    start_->setText(state == "ready" ? "新建会话" : state == "starting" ? "正在启动…" : "启动 Agent");
-    start_->setEnabled(ready_ && !starting_ && state != "starting");
-    stop_->setEnabled(ready_ && state != "stopped");
-    stop_->setVisible(state != "stopped");
-    ask_->setEnabled(ready_ && state == "ready" && !askPending_);
-    ask_->setText(askPending_ ? "正在回复…" : "发送提问");
-    composerHint_->setText(askPending_ ? "正在查阅资料并生成回答…" : state == "ready"
-        ? QKeySequence(Qt::CTRL | Qt::Key_Return).toString(QKeySequence::NativeText) + " 发送 · Enter 换行"
-        : "启动 Agent 后可提问；文本可随时保存");
-    updateLibraryActions();
-    updateBackgroundStatus();
-}
-
-void MainWindow::updateProgress(const QString &text) {
-    progress_->setPlainText(text);
-    progress_->setVisible(!text.isEmpty());
 }
 
 void MainWindow::showPermissions(const QJsonObject &permissions) {
     const bool supported = permissions.value("captureSupported").toBool();
-    accessibility_->setVisible(supported); screenRecording_->setVisible(supported);
-    capture_->setEnabled(ready_ && supported);
-    if (!supported) { permissionStatus_->setText("此平台尚未接入窗口截图。可使用资料导入和对话。"); return; }
-    permissionStatus_->setText(QString("辅助功能：%1\n屏幕录制：%2\n快捷键：%3")
-        .arg(permissions.value("accessibility").toBool() ? "已授权" : "未授权")
-        .arg(permissions.value("screenCapture").toBool() ? "已授权" : "未授权")
-        .arg(permissions.value("shortcutRegistered").toBool() ? "⌃⌥S" : "未注册"));
-    const auto error = permissions.value("shortcutError").toString();
-    if (!error.isEmpty()) appendMessage("快捷键", error);
-}
-
-void MainWindow::captureLater() {
-    capture_->setEnabled(false);
-    hide();
-    QTimer::singleShot(3000, this, [this] {
-        if (closing_) return;
-        client_.request("capture", {}, [this](const QJsonValue &, const QString &error) {
-            show();
-            capture_->setEnabled(ready_);
-            if (!error.isEmpty()) showFailure(error);
-        });
-    });
-}
-
-void MainWindow::handleEvent(const QString &name, const QJsonObject &data) {
-    if (name == "libraryChanged") refreshLibrary();
-    else if (name == "agentState") setAgentState(data.value("state").toString());
-    else if (name == "status") statusBar()->showMessage(data.value("message").toString());
-    else if (name == "warning") showFailure(data.value("message").toString());
-    else if (name == "progress") updateProgress(data.value("text").toString());
-    else if (name == "readerStatus") {
-        readerStatus_->setText(data.value("message").toString());
-        statusBar()->showMessage(data.value("message").toString());
+    const auto captureMode = permissions.value("captureMode").toString("focusedWindow");
+    const bool systemSettings =
+        permissions.value("permissionMode")
+            .toString(permissions.value("platform").toString() == "macOS" ? "systemSettings" : "none") ==
+        "systemSettings";
+    accessibility_->setVisible(supported && systemSettings);
+    screenRecording_->setVisible(supported && systemSettings);
+    capture_->setEnabled(viewModel_.state().ready && supported && !viewModel_.state().capturing);
+    const auto message = permissions.value("message").toString();
+    if (!supported) {
+        permissionStatus_->setText(message.isEmpty() ? "此平台尚未接入窗口截图。可使用资料导入和对话。" : message);
+        return;
     }
-    else if (name == "captured") statusBar()->showMessage("截图已保存 · 正在排队生成概述");
-    else if (name == "screenshotResult") {
-        const auto status = data.value("status").toString();
-        if (status == "completed") {
-            readerStatus_->setText("截图概述文件已保存");
-            statusBar()->showMessage("截图概述已保存到文件。");
-        } else if (status == "failed") {
-            readerStatus_->setText("截图概述失败：" + data.value("error").toString());
-            statusBar()->showMessage(readerStatus_->text());
-        }
-    } else if (name == "interaction") showInteraction(data);
-    else if (name == "interactionCancelled") for (const auto &id : data.value("ids").toArray()) cancelInteraction(id.toString());
+    capture_->setText(captureMode == "interactive" ? "选择窗口或区域…" : "截取窗口 · 3 秒");
+    auto shortcut = permissions.value("shortcutRegistered").toBool()
+                        ? permissions.value("shortcutLabel").toString("⌃⌥S")
+                        : QString("未注册");
+    capture_->setToolTip(captureMode == "interactive"
+                             ? "通过系统截图选择器选择窗口或区域；取消不会保存资料。"
+                             : "窗口会暂时隐藏，请在三秒内切换到目标窗口。截图快捷键：" + shortcut);
+    QString status = systemSettings ? QString("辅助功能：%1\n屏幕录制：%2")
+                                          .arg(permissions.value("accessibility").toBool() ? "已授权" : "未授权")
+                                          .arg(permissions.value("screenCapture").toBool() ? "已授权" : "未授权")
+                                    : message;
+    status += "\n快捷键：" + shortcut;
+    const auto error = permissions.value("shortcutError").toString();
+    if (!error.isEmpty())
+        status += "\n" + error;
+    permissionStatus_->setText(status);
 }
 
 void MainWindow::appendMessage(const QString &heading, const QString &text) {
     // Render model and source text as text, never executable HTML or remote resources.
     conversationStack_->setCurrentWidget(transcript_);
-    transcript_->append("<p style='color:#398067; font-size:12px;'><b>" + heading.toHtmlEscaped() + "</b></p><p>" + text.toHtmlEscaped().replace('\n', "<br>") + "</p><hr>");
-}
-
-QString MainWindow::sourceList(const QJsonArray &sources) {
-    QStringList lines;
-    for (const auto &source : sources) {
-        const auto record = source.toObject();
-        lines << "[资料 " + record.value("id").toString() + "] " + record.value("summary").toString();
-    }
-    return lines.isEmpty() ? "没有选中资料" : lines.join('\n');
+    transcript_->append("<p><b>" + heading.toHtmlEscaped() + "</b></p><p>" +
+                        text.toHtmlEscaped().replace('\n', "<br>") + "</p><hr>");
 }
 
 void MainWindow::showFailure(const QString &message) {
@@ -912,7 +978,8 @@ void MainWindow::showFailure(const QString &message) {
 
 void MainWindow::showInteraction(const QJsonObject &request) {
     const auto id = request.value("id").toString();
-    if (interactions_.contains(id)) return;
+    if (interactions_.contains(id))
+        return;
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle(request.value("title").toString("Agent 需要回应"));
@@ -936,7 +1003,10 @@ void MainWindow::showInteraction(const QJsonObject &request) {
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     buttons->button(QDialogButtonBox::Ok)->setText("提交回应");
     buttons->button(QDialogButtonBox::Cancel)->setText("取消本次");
-    const auto validate = [=] { buttons->button(QDialogButtonBox::Ok)->setEnabled(choices->currentIndex() > 0 || (text->isVisible() && !text->toPlainText().isEmpty())); };
+    const auto validate = [=] {
+        buttons->button(QDialogButtonBox::Ok)
+            ->setEnabled(choices->currentIndex() > 0 || (text->isVisible() && !text->toPlainText().isEmpty()));
+    };
     connect(choices, &QComboBox::currentIndexChanged, dialog, validate);
     connect(text, &QPlainTextEdit::textChanged, dialog, validate);
     connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
@@ -944,14 +1014,19 @@ void MainWindow::showInteraction(const QJsonObject &request) {
     layout->addWidget(buttons);
     interactions_.insert(id, dialog);
     connect(dialog, &QDialog::finished, this, [=](int result) {
-        if (!interactions_.remove(id)) return;
+        if (!interactions_.remove(id))
+            return;
         QJsonObject reply{{"id", id}, {"kind", "cancelled"}};
         if (result == QDialog::Accepted) {
             if (request.value("acceptsText").toBool() && !text->toPlainText().isEmpty()) {
-                reply.insert("kind", "text"); reply.insert("value", text->toPlainText());
-            } else { reply.insert("kind", "choice"); reply.insert("value", choices->currentData().toString()); }
+                reply.insert("kind", "text");
+                reply.insert("value", text->toPlainText());
+            } else {
+                reply.insert("kind", "choice");
+                reply.insert("value", choices->currentData().toString());
+            }
         }
-        client_.request("interaction/respond", reply);
+        viewModel_.respond(reply);
     });
     dialog->open();
     validate();
@@ -959,21 +1034,27 @@ void MainWindow::showInteraction(const QJsonObject &request) {
 
 void MainWindow::cancelInteraction(const QString &id) {
     const auto dialog = interactions_.take(id);
-    if (dialog) dialog->reject();
+    if (dialog)
+        dialog->reject();
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
-    if (!client_.isRunning()) {
+    if (!viewModel_.isRunning()) {
         statusTray_->hide();
         event->accept();
         emit shutdownComplete();
         return;
     }
     event->ignore();
-    if (closing_) return;
-    closing_ = true;
+    if (viewModel_.state().closing)
+        return;
     setEnabled(false);
-    statusBar()->showMessage("正在停止后端和 agent…");
-    updateBackgroundStatus();
-    client_.shutdown();
+    statusBar()->showMessage("正在停止后端和 Agent…");
+    viewModel_.shutdown();
+}
+
+void MainWindow::resizeEvent(QResizeEvent *event) {
+    QMainWindow::resizeEvent(event);
+    if (libraryPanel_ && settingsPanel_)
+        libraryPanel_->setVisible(settingsPanel_->isHidden() || width() >= 1320);
 }

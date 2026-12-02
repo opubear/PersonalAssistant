@@ -1,5 +1,5 @@
-import { AssistantClient, HttpTransport } from '@qiyi/client';
 import type { RuntimeStatus } from '@qiyi/adapters';
+import { AssistantClient, HttpTransport } from '@qiyi/client';
 
 export const client = new AssistantClient(new HttpTransport('/api/rpc'));
 export type LocalStatus = RuntimeStatus & { transport: string };
@@ -24,12 +24,4 @@ export function download(name: string, content: string, type = 'application/json
   link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-export function formatTime(value: string): string {
-  return new Intl.DateTimeFormat('zh-CN', {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(new Date(value));
 }

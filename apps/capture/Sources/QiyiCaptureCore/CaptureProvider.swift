@@ -16,12 +16,14 @@ public struct FocusedWindowTarget<Handle> {
 public protocol WindowCaptureProvider {
     associatedtype WindowHandle
 
-    /// Pin the focused window synchronously at the trigger, before any await.
-    /// Throw if permissions or window identity cannot be established.
+    /// Direct adapters pin the focused window synchronously before any await.
+    /// Interactive desktops instead return a handle for the system's explicit
+    /// user-selection operation; they must advertise interactive capture mode.
     func focusedWindow() throws -> FocusedWindowTarget<WindowHandle>
 
     /// Capture the pinned window as a complete PNG, without writing files or
-    /// showing UI. A later focus change must not change the capture target.
+    /// showing application UI. A later focus change must not change a pinned
+    /// native window; an interactive target requires the user's system chooser.
     func capturePNG(_ window: WindowHandle) async throws -> Data
 }
 

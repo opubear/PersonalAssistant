@@ -32,6 +32,7 @@
     "install:skill": "node scripts/install-skill.mjs"
   },
   "dependencies": {
+    "@echogarden/fvad-wasm": "0.2.0",
     "@fastify/static": "^10.1.10",
     "@modelcontextprotocol/server": "^2.4.0",
     "dotenv": "^17.2.3",

@@ -1,0 +1,233 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { RealtimeVoice } from '../apps/ai/src/realtime-voice.js';
+import {
+  type VoiceBackground,
+  type VoiceLiveEvents,
+  type VoiceTranscript,
+} from '../apps/ai/src/voice-live.js';
+
+class TestSocket extends EventTarget {
+  readyState: number = WebSocket.OPEN;
+  bufferedAmount = 0;
+  sent: Record<string, any>[] = [];
+
+  send(data: string) {
+    assert.equal(this.readyState, WebSocket.OPEN);
+    this.sent.push(JSON.parse(data));
+  }
+
+  close() {
+    this.readyState = WebSocket.CLOSED;
+    this.dispatchEvent(new Event('close'));
+  }
+
+  receive(type: string, fields = {}) {
+    this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type, ...fields }) }));
+  }
+}
+
+function session(socket: TestSocket) {
+  return new RealtimeVoice({ apiKey: 'fixture' }, (url, key) => {
+    assert.equal(url, 'wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini');
+    assert.equal(key, 'fixture');
+    return socket;
+  });
+}
+
+async function open(
+  socket: TestSocket,
+  live: RealtimeVoice,
+  events: VoiceLiveEvents,
+  background?: VoiceBackground,
+) {
+  const ready = live.start(
+    events,
+    [
+      { role: 'user', text: '旧问题' },
+      { role: 'assistant', text: '旧答复' },
+    ],
+    background,
+  );
+  socket.receive('session.created');
+  socket.receive('session.updated');
+  await ready;
+}
+
+test('Realtime negotiates audio, seeds context and stops unplayed audio on interruption', async () => {
+  const socket = new TestSocket();
+  const live = session(socket);
+  const played: Buffer[] = [];
+  const busy: boolean[] = [];
+  let discarded = 0;
+  try {
+    const starting = open(
+      socket,
+      live,
+      {
+        audio: (data) => played.push(data),
+        busy: (active) => busy.push(active),
+        interruptAudio() {
+          discarded++;
+          return 60;
+        },
+        disconnected: assert.fail,
+      },
+      { instructions: '说中文', facts: '{"selected":"本地文档"}' },
+    );
+    await starting;
+    const [configuration, background, user, assistant] = socket.sent;
+    assert.equal(configuration?.type, 'session.update');
+    assert.match(configuration?.session.instructions, /说中文/);
+    assert.doesNotMatch(configuration?.session.instructions, /本地文档/);
+    assert.equal(background?.item.role, 'user');
+    assert.match(background?.item.content[0].text, /本地文档/);
+    assert.deepEqual(configuration?.session.audio.input.format, {
+      type: 'audio/pcm',
+      rate: 24_000,
+    });
+    assert.equal(configuration?.session.audio.input.turn_detection.interrupt_response, true);
+    assert.deepEqual(user?.item.content, [{ type: 'input_text', text: '旧问题' }]);
+    assert.deepEqual(assistant?.item.content, [{ type: 'output_text', text: '旧答复' }]);
+
+    const pcm = Buffer.alloc(4800, 1); // 100 ms
+    assert.equal(live.sendAudio(pcm), true);
+    assert.deepEqual(socket.sent.at(-1), {
+      type: 'input_audio_buffer.append',
+      audio: pcm.toString('base64'),
+    });
+    socket.receive('response.created', { response: { id: 'resp' } });
+    const chunk = {
+      response_id: 'resp',
+      item_id: 'item',
+      content_index: 0,
+      delta: pcm.toString('base64'),
+    };
+    socket.receive('response.output_audio.delta', chunk);
+    assert.deepEqual(played, [pcm]);
+    socket.bufferedAmount = 32 * 1024;
+    assert.equal(live.sendAudio(pcm), false);
+    socket.receive('input_audio_buffer.speech_started');
+    assert.equal(discarded, 1);
+    assert.deepEqual(
+      { ...socket.sent.at(-1), event_id: undefined },
+      {
+        type: 'conversation.item.truncate',
+        event_id: undefined,
+        item_id: 'item',
+        content_index: 0,
+        audio_end_ms: 40,
+      },
+    );
+    socket.receive('response.output_audio.delta', chunk);
+    assert.equal(played.length, 1);
+    socket.receive('response.done', { response: { id: 'resp', status: 'cancelled' } });
+    assert.deepEqual(busy, [true, false]);
+    socket.bufferedAmount = 0;
+    assert.equal(live.sendAudio(pcm), true);
+  } finally {
+    await live.close();
+  }
+});
+
+test('Realtime returns correlated Agent results and cancels stale work on new speech', async () => {
+  const socket = new TestSocket();
+  const live = session(socket);
+  const first = Promise.withResolvers<string>(),
+    second = Promise.withResolvers<string>();
+  const pending = [first.promise, second.promise];
+  const queries: string[] = [],
+    signals: AbortSignal[] = [];
+  const toolResponse = (id: string, question: string) =>
+    socket.receive('response.done', {
+      response: {
+        id: 'resp_' + id,
+        status: 'completed',
+        output: [
+          {
+            type: 'function_call',
+            call_id: id,
+            name: 'ask_qiyi',
+            arguments: JSON.stringify({ question }),
+            status: 'completed',
+          },
+        ],
+      },
+    });
+  try {
+    await open(socket, live, {
+      audio() {},
+      async delegate(history, signal) {
+        queries.push(history[0]!.text);
+        signals.push(signal);
+        return pending.shift()!;
+      },
+      disconnected: assert.fail,
+    });
+    toolResponse('call_1', '我的资料里有哪些笔记？');
+    assert.deepEqual(queries, ['我的资料里有哪些笔记？']);
+    assert.equal(
+      socket.sent.some((event) => event.type === 'response.create'),
+      false,
+    );
+    first.resolve('有会议笔记');
+    await new Promise((done) => setImmediate(done));
+    const [toolOutput, followup] = socket.sent.slice(-2);
+    assert.equal(toolOutput?.item.call_id, 'call_1');
+    assert.deepEqual(JSON.parse(toolOutput?.item.output), { answer: '有会议笔记' });
+    assert.equal(followup?.type, 'response.create');
+
+    socket.receive('response.created', { response: { id: 'resp_call_2' } });
+    toolResponse('call_2', '查另一个文件');
+    socket.receive('input_audio_buffer.speech_started');
+    assert.equal(signals[1]?.aborted, true);
+    assert.equal(socket.sent.at(-1)?.item.call_id, 'call_2');
+    assert.match(socket.sent.at(-1)?.item.output, /新的语音输入/);
+    const count = socket.sent.length;
+    second.resolve('已经过期的结果');
+    await new Promise((done) => setImmediate(done));
+    assert.equal(socket.sent.length, count);
+  } finally {
+    first.resolve('');
+    second.resolve('');
+    await live.close();
+  }
+});
+
+test('Realtime preserves the user/assistant order when input transcription completes late', async () => {
+  const socket = new TestSocket();
+  const live = session(socket);
+  const transcript: VoiceTranscript[] = [];
+  try {
+    await open(socket, live, {
+      audio() {},
+      transcript: (entry) => transcript.push(entry),
+      disconnected: assert.fail,
+    });
+    socket.receive('input_audio_buffer.committed', { item_id: 'input' });
+    socket.receive('response.done', {
+      response: {
+        id: 'r',
+        status: 'completed',
+        output: [
+          {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_audio', transcript: '模型回答' }],
+          },
+        ],
+      },
+    });
+    assert.deepEqual(transcript, []);
+    socket.receive('conversation.item.input_audio_transcription.completed', {
+      item_id: 'input',
+      transcript: '用户问题',
+    });
+    assert.deepEqual(transcript, [
+      { role: 'user', text: '用户问题' },
+      { role: 'assistant', text: '模型回答' },
+    ]);
+  } finally {
+    await live.close();
+  }
+});

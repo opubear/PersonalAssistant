@@ -1,0 +1,431 @@
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import {
+  voiceInput,
+  voiceInstructions,
+  type VoiceBackground,
+  type VoiceLive,
+  type VoiceLiveEvents,
+  type VoiceTranscript,
+} from './voice-live.js';
+import {
+  connectVoiceSocket,
+  voiceAudioBackpressureBytes,
+  voiceApiKey,
+  type ConnectVoiceSocket,
+  type VoiceSocket,
+} from './voice-websocket.js';
+
+const endpoint = 'wss://api.openai.com/v1/realtime';
+const typeSchema = z.object({ type: z.string() }).passthrough();
+const responseSchema = z.object({
+  id: z.string().min(1),
+  status: z.string().optional(),
+  output: z.array(z.object({ type: z.string() }).passthrough()).optional(),
+});
+const audioSchema = z.object({
+  response_id: z.string(),
+  item_id: z.string(),
+  content_index: z.number().int().nonnegative(),
+  delta: z.base64(),
+});
+const toolSchema = z.object({
+  type: z.literal('function_call'),
+  call_id: z.string().min(1).max(512),
+  name: z.string(),
+  arguments: z.string(),
+  status: z.literal('completed').optional(),
+});
+const questionSchema = z.strictObject({ question: z.string().trim().min(1).max(4000) });
+const toolName = 'ask_qiyi';
+const instructions =
+  '需要个人资料、截图、核实或详细推理时调用 ask_qiyi，传达用户当次请求，再根据工具结果给出简短语音答复。';
+const tools = [
+  {
+    type: 'function',
+    name: toolName,
+    description: '通过用户选定的问答 Agent 查阅资料或回答需要核实的问题。',
+    parameters: {
+      type: 'object',
+      properties: { question: { type: 'string', description: '包含必要上下文的用户问题。' } },
+      required: ['question'],
+      additionalProperties: false,
+    },
+  },
+];
+
+type ToolCall = z.infer<typeof toolSchema>;
+interface ToolBatch {
+  abort: AbortController;
+  calls: ToolCall[];
+}
+interface AudioItem {
+  itemId: string;
+  contentIndex: number;
+  bytes: number;
+}
+
+export class RealtimeVoice implements VoiceLive {
+  readonly sampleRate = 24_000;
+  private socket?: VoiceSocket;
+  private events?: VoiceLiveEvents;
+  private phase: 'idle' | 'starting' | 'ready' | 'closed' = 'idle';
+  private timer?: NodeJS.Timeout;
+  private ready?: PromiseWithResolvers<void>;
+  private configured = false;
+  private activeResponses = new Set<string>();
+  private interruptedResponses = new Set<string>();
+  private handledCalls = new Set<string>();
+  private truncateEvents = new Set<string>();
+  private batch?: ToolBatch;
+  private followupEventId?: string;
+  private transcriptQueue: { itemId?: string; role: VoiceTranscript['role']; text?: string }[] = [];
+  private latestAudio?: AudioItem;
+
+  constructor(
+    private readonly config: { apiKey: string; model?: string; voice?: string },
+    private readonly openSocket: ConnectVoiceSocket = connectVoiceSocket,
+  ) {}
+
+  static fromEnv(env = process.env) {
+    return new RealtimeVoice({
+      apiKey: voiceApiKey(env),
+      model: env.QIYI_REALTIME_MODEL?.trim() || undefined,
+      voice: env.QIYI_REALTIME_VOICE?.trim() || undefined,
+    });
+  }
+
+  async start(
+    events: VoiceLiveEvents,
+    history: readonly VoiceTranscript[] = [],
+    background?: VoiceBackground,
+  ) {
+    if (this.phase !== 'idle') throw new Error('此 Realtime 会话已启动或关闭。');
+    const prior = voiceInput(history, background);
+    const url = new URL(endpoint);
+    url.searchParams.set('model', this.config.model ?? 'gpt-realtime-2.1-mini');
+    const socket = this.openSocket(url.href, this.config.apiKey);
+    this.socket = socket;
+    this.events = events;
+    this.phase = 'starting';
+    const ready = Promise.withResolvers<void>();
+    this.ready = ready;
+    this.timer = setTimeout(() => this.finish(new Error('连接 OpenAI Realtime 超时。')), 15_000);
+    socket.addEventListener('message', (event) => {
+      try {
+        if (this.phase === 'closed') return;
+        if (typeof event.data !== 'string' || event.data.length > 2 * 1024 * 1024)
+          throw new Error('无效的 Realtime 事件。');
+        this.receive(typeSchema.parse(JSON.parse(event.data)), prior, background);
+      } catch {
+        this.finish(new Error('处理 OpenAI Realtime 事件失败。'));
+      }
+    });
+    socket.addEventListener('error', () =>
+      this.finish(new Error('OpenAI Realtime 连接失败，请检查网络、API 密钥和模型权限。')),
+    );
+    socket.addEventListener('close', () => this.finish(new Error('OpenAI Realtime 连接已断开。')));
+    return ready.promise;
+  }
+
+  private configure(background?: VoiceBackground) {
+    this.configured = true;
+    const format = { type: 'audio/pcm', rate: this.sampleRate };
+    this.send({
+      type: 'session.update',
+      session: {
+        type: 'realtime',
+        instructions: voiceInstructions(instructions, background),
+        output_modalities: ['audio'],
+        audio: {
+          input: {
+            format,
+            transcription: { model: 'gpt-transcribe' },
+            turn_detection: {
+              type: 'server_vad',
+              create_response: true,
+              interrupt_response: true,
+              prefix_padding_ms: 300,
+              silence_duration_ms: 550,
+            },
+          },
+          output: { format, voice: this.config.voice ?? 'marin' },
+        },
+        tools,
+      },
+    });
+  }
+
+  sendAudio(pcm: Buffer) {
+    if (this.phase !== 'ready' || !pcm.length) return false;
+    if (pcm.length % 2 || pcm.length > this.sampleRate * 2)
+      throw new Error('麦克风音频必须为完整的 PCM16 样本，单帧不超过一秒。');
+    if (this.socket && this.socket.bufferedAmount >= voiceAudioBackpressureBytes) return false;
+    return this.send({ type: 'input_audio_buffer.append', audio: pcm.toString('base64') });
+  }
+
+  async close() {
+    // Realtime WebSocket sessions end when their transport closes.
+    this.finish();
+  }
+
+  private send(event: Record<string, unknown>) {
+    const socket = this.socket;
+    if (this.phase === 'closed') return false;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      this.finish(new Error('OpenAI Realtime 连接已断开。'));
+      return false;
+    }
+    if (socket.bufferedAmount > 128 * 1024) {
+      this.finish(new Error('语音上传积压，请检查网络后重新连接。'));
+      return false;
+    }
+    try {
+      socket.send(JSON.stringify(event));
+      return true;
+    } catch {
+      this.finish(new Error('无法向 OpenAI Realtime 发送数据。'));
+      return false;
+    }
+  }
+
+  private receive(
+    event: z.infer<typeof typeSchema>,
+    prior: readonly VoiceTranscript[],
+    background?: VoiceBackground,
+  ) {
+    if (event.type === 'error') {
+      this.reportError(event.error);
+      return;
+    }
+    if (this.phase === 'starting') {
+      if (event.type === 'session.created' && !this.configured) this.configure(background);
+      if (event.type === 'session.updated' && this.configured) this.becomeReady(prior);
+      return;
+    }
+    if (this.phase !== 'ready') return;
+    switch (event.type) {
+      case 'input_audio_buffer.speech_started':
+        this.interrupt();
+        break;
+      case 'response.created':
+        this.followupEventId = undefined;
+        this.activeResponses.add(responseSchema.parse(event.response).id);
+        this.updateBusy();
+        break;
+      case 'response.done':
+        this.responseDone(responseSchema.parse(event.response));
+        break;
+      case 'response.output_audio.delta':
+        this.outputAudio(audioSchema.parse(event));
+        break;
+      case 'input_audio_buffer.committed':
+        if (typeof event.item_id === 'string')
+          this.queueTranscript({ itemId: event.item_id, role: 'user' });
+        break;
+      case 'conversation.item.input_audio_transcription.completed':
+      case 'conversation.item.input_audio_transcription.failed':
+        if (typeof event.item_id === 'string')
+          this.completeTranscript(
+            event.item_id,
+            typeof event.transcript === 'string' ? event.transcript : '',
+          );
+        break;
+      case 'conversation.item.truncated':
+        if (typeof event.client_event_id === 'string')
+          this.truncateEvents.delete(event.client_event_id);
+        break;
+    }
+  }
+
+  private becomeReady(prior: readonly VoiceTranscript[]) {
+    for (const { role, text } of prior) {
+      if (!text.trim()) continue;
+      this.send({
+        type: 'conversation.item.create',
+        item: {
+          type: 'message',
+          role,
+          content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }],
+        },
+      });
+    }
+    if (this.phase !== 'starting') return;
+    clearTimeout(this.timer);
+    this.phase = 'ready';
+    this.ready?.resolve();
+    this.ready = undefined;
+  }
+
+  private outputAudio(event: z.infer<typeof audioSchema>) {
+    if (this.interruptedResponses.has(event.response_id)) return;
+    const pcm = Buffer.from(event.delta, 'base64');
+    if (pcm.length % 2) throw new Error('无效的 Realtime 音频。');
+    if (
+      this.latestAudio?.itemId !== event.item_id ||
+      this.latestAudio?.contentIndex !== event.content_index
+    )
+      this.latestAudio = { itemId: event.item_id, contentIndex: event.content_index, bytes: 0 };
+    this.latestAudio.bytes += pcm.length;
+    this.events?.audio(pcm);
+  }
+
+  private interrupt() {
+    for (const id of this.activeResponses) this.interruptedResponses.add(id);
+    this.cancelBatch(true);
+    const remaining = this.events?.interruptAudio?.() ?? 0;
+    const audio = this.latestAudio;
+    this.latestAudio = undefined;
+    if (!audio || !(remaining > 0)) return;
+    const eventId = randomUUID();
+    this.truncateEvents.add(eventId);
+    if (this.truncateEvents.size > 32)
+      this.truncateEvents.delete(this.truncateEvents.values().next().value!);
+    this.send({
+      type: 'conversation.item.truncate',
+      event_id: eventId,
+      item_id: audio.itemId,
+      content_index: audio.contentIndex,
+      audio_end_ms: Math.max(0, Math.floor((audio.bytes * 500) / this.sampleRate - remaining)),
+    });
+  }
+
+  private responseDone(response: z.infer<typeof responseSchema>) {
+    this.activeResponses.delete(response.id);
+    const interrupted = this.interruptedResponses.delete(response.id);
+    if (!interrupted && response.status === 'completed') {
+      const calls: ToolCall[] = [];
+      for (const item of response.output ?? []) {
+        if (item.type === 'message' && item.role === 'assistant' && Array.isArray(item.content)) {
+          for (const part of item.content) {
+            const text = z.object({ transcript: z.string() }).safeParse(part);
+            if (text.success)
+              this.queueTranscript({ role: 'assistant', text: text.data.transcript });
+          }
+        }
+        const call = toolSchema.safeParse(item);
+        if (call.success && !this.handledCalls.has(call.data.call_id)) {
+          this.handledCalls.add(call.data.call_id);
+          calls.push(call.data);
+        }
+      }
+      if (calls.length) void this.runTools(calls);
+    } else if (!interrupted && response.status === 'failed') {
+      this.events?.warning?.(new Error('OpenAI Realtime 未能完成本轮回复。'));
+    }
+    this.updateBusy();
+  }
+
+  private async runTools(calls: ToolCall[]) {
+    this.cancelBatch(true);
+    const batch = { abort: new AbortController(), calls };
+    this.batch = batch;
+    const results = await Promise.all(
+      calls.map((call) => this.answerTool(call, batch.abort.signal)),
+    );
+    if (this.phase !== 'ready' || this.batch !== batch) return;
+    this.batch = undefined;
+    for (const [index, call] of calls.entries()) this.toolOutput(call.call_id, results[index]!);
+    if (this.phase === 'ready') {
+      this.followupEventId = randomUUID();
+      this.send({ type: 'response.create', event_id: this.followupEventId });
+      this.updateBusy();
+    }
+  }
+
+  private async answerTool(call: ToolCall, signal: AbortSignal) {
+    try {
+      if (call.name !== toolName || !this.events?.delegate)
+        return { error: '当前无法使用该工具。' };
+      const { question } = questionSchema.parse(JSON.parse(call.arguments));
+      const answer = await this.events.delegate([{ role: 'user', text: question }], signal);
+      return {
+        answer: answer.slice(0, 1800),
+        ...(answer.length > 1800 ? { detail: '完整结果见应用。' } : {}),
+      };
+    } catch {
+      return { error: '后台问答未完成。' };
+    }
+  }
+
+  private cancelBatch(notify: boolean) {
+    const batch = this.batch;
+    if (!batch) return;
+    this.batch = undefined;
+    batch.abort.abort();
+    if (notify)
+      for (const call of batch.calls)
+        this.toolOutput(call.call_id, { error: '用户已开始新的语音输入。' });
+    this.updateBusy();
+  }
+
+  private toolOutput(id: string, result: { answer?: string; error?: string; detail?: string }) {
+    this.send({
+      type: 'conversation.item.create',
+      item: { type: 'function_call_output', call_id: id, output: JSON.stringify(result) },
+    });
+  }
+
+  private updateBusy() {
+    if (this.phase === 'ready')
+      this.events?.busy?.(!!this.activeResponses.size || !!this.batch || !!this.followupEventId);
+  }
+
+  private queueTranscript(entry: (typeof this.transcriptQueue)[number]) {
+    // ASR runs separately and can complete after the model has replied.
+    this.transcriptQueue.push(entry);
+    if (this.transcriptQueue.length > 16) this.transcriptQueue.shift();
+    this.flushTranscripts();
+  }
+
+  private completeTranscript(itemId: string, text: string) {
+    const entry = this.transcriptQueue.find((item) => item.itemId === itemId);
+    if (entry) entry.text = text;
+    else this.queueTranscript({ role: 'user', text });
+    this.flushTranscripts();
+  }
+
+  private flushTranscripts() {
+    while (this.transcriptQueue[0]?.text !== undefined) {
+      const { role, text } = this.transcriptQueue.shift()!;
+      if (text!.trim()) this.events?.transcript?.({ role, text: text! });
+    }
+  }
+
+  private reportError(value: unknown) {
+    const parsed = z
+      .object({ code: z.string().nullish(), event_id: z.string().nullish() })
+      .safeParse(value);
+    const code = parsed.success ? parsed.data.code : undefined;
+    const detail = code && /^[\w-]{1,80}$/.test(code) ? `（${code}）` : '';
+    const id = parsed.success ? parsed.data.event_id : undefined;
+    if (id && id === this.followupEventId) {
+      this.followupEventId = undefined;
+      this.events?.warning?.(
+        new Error(`OpenAI Realtime 未能继续播报问答结果${detail}，可在界面查看。`),
+      );
+      this.updateBusy();
+      return;
+    }
+    if (id && this.truncateEvents.delete(id)) {
+      this.events?.warning?.(new Error(`OpenAI Realtime 未能更新被打断的回复${detail}。`));
+      return;
+    }
+    this.finish(new Error(`OpenAI Realtime 拒绝了请求${detail}。`));
+  }
+
+  private finish(error?: Error) {
+    if (this.phase === 'closed') return;
+    const wasReady = this.phase === 'ready';
+    this.phase = 'closed';
+    clearTimeout(this.timer);
+    this.cancelBatch(false);
+    this.transcriptQueue = [];
+    this.ready?.reject(error ?? new Error('Realtime 连接已取消。'));
+    this.ready = undefined;
+    this.socket?.close();
+    const events = this.events;
+    this.events = undefined;
+    if (wasReady && error) events?.disconnected(error);
+  }
+}

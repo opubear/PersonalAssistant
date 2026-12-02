@@ -2,10 +2,6 @@ import Foundation
 import QiyiAgents
 import QiyiCaptureCore
 import QiyiKnowledge
-#if os(macOS)
-import AppKit
-import QiyiMacOS
-#endif
 
 /// A local JSONL interface shared by desktop frontends. The service owns all
 /// mutations and agent lifetimes; a UI never edits the library files directly.
@@ -27,22 +23,24 @@ final class SnapService {
     private var activeIDs: Set<String> = []
     private var shortcutError: String?
     private var personalContext = ""
-    #if os(macOS)
-    private var hotKey: MacOSGlobalHotKey?
-    private lazy var captureBackend = ScreenshotBackend(provider: MacOSCaptureProvider(), store: FileScreenshotStore(directory: directory))
-    #endif
+    private let platform: any CapturePlatform
 
-    init(directory: URL, emit: @escaping ([String: Any]) -> Void, finish: @escaping () -> Void) {
+    init(directory: URL, platform: any CapturePlatform, emit: @escaping ([String: Any]) -> Void, finish: @escaping () -> Void) {
         self.directory = directory
+        self.platform = platform
         self.store = KnowledgeStore(directory: directory.appendingPathComponent("library", isDirectory: true))
         self.emit = emit
         self.finish = finish
+        platform.onStatusChanged = { [weak self] in
+            guard let self, !self.isClosing else { return }
+            do { self.event("permissionsChanged", try self.permissions()) }
+            catch { self.event("warning", ["message": error.localizedDescription]) }
+        }
     }
 
     func registerShortcut() {
-        #if os(macOS)
         do {
-            hotKey = try MacOSGlobalHotKey { [weak self] in
+            try platform.registerShortcut { [weak self] in
                 guard let self else { return }
                 do {
                     // Pin the focused window synchronously at the key event.
@@ -56,7 +54,6 @@ final class SnapService {
                 }
             }
         } catch { shortcutError = error.localizedDescription }
-        #endif
     }
 
     func receive(_ message: [String: Any]) {
@@ -96,25 +93,20 @@ final class SnapService {
                 reader = ["configured": false, "configuration": try json(defaults), "error": error.localizedDescription]
                 event("warning", ["message": "无法读取临时读图设置，原文件未被覆盖：\(error.localizedDescription)"])
             }
-            return ["protocolVersion": 1, "directory": directory.path, "permissions": permissions(),
+            return ["protocolVersion": 1, "directory": directory.path, "permissions": try permissions(),
                     "configuration": try json(configuration), "reader": reader]
-        case "permissions/status": return permissions()
+        case "permissions/status": return try permissions()
         case "context/set":
             let text = try string("text", in: params)
             guard text.utf8.count <= 1_024 * 1_024 else { throw AgentError("个人上下文过大。") }
             personalContext = text
             return [:] as [String: String]
         case "permissions/request":
-            #if os(macOS)
-            switch try string("kind", in: params) {
-            case "accessibility": MacOSPermissions.requestAccessibility()
-            case "screenCapture": MacOSPermissions.requestScreenCapture()
-            default: throw AgentError("未知权限类型。")
+            guard let permission = CapturePermission(rawValue: try string("kind", in: params)) else {
+                throw AgentError("未知权限类型。")
             }
-            return permissions()
-            #else
-            throw AgentError("当前平台尚未提供窗口截图适配。")
-            #endif
+            try platform.requestPermission(permission)
+            return try permissions()
         case "capture": return try json(await capture())
         case "library/list": return try json(await store.list())
         case "library/content":
@@ -343,8 +335,7 @@ final class SnapService {
     }
 
     private func beginCapture() throws -> Task<ScreenshotReceipt, Error> {
-        #if os(macOS)
-        guard let task = try captureBackend.captureFocusedWindow() else { throw AgentError("正在截图，请稍后重试。") }
+        guard let task = try platform.beginCapture() else { throw AgentError("正在截图，请稍后重试。") }
         return Task {
             let receipt = try await task.value
             do {
@@ -361,19 +352,12 @@ final class SnapService {
             } catch { event("warning", ["message": "截图已保存，但概述未启动：\(error.localizedDescription)"]) }
             return receipt
         }
-        #else
-        throw AgentError("当前平台尚未提供窗口截图适配，可使用文本和图片导入。")
-        #endif
     }
 
-    private func permissions() -> [String: Any] {
-        #if os(macOS)
-        let value = MacOSPermissions.status()
-        return ["platform": "macOS", "captureSupported": true, "accessibility": value.accessibility,
-                "screenCapture": value.screenCapture, "shortcutRegistered": hotKey != nil, "shortcutError": shortcutError ?? ""]
-        #else
-        return ["platform": "other", "captureSupported": false, "shortcutRegistered": false]
-        #endif
+    private func permissions() throws -> [String: Any] {
+        var value = try json(platform.status) as? [String: Any] ?? [:]
+        if let shortcutError { value["shortcutError"] = shortcutError }
+        return value
     }
 
     func shutdown() {
@@ -381,9 +365,7 @@ final class SnapService {
         isClosing = true
         stopAgent()
         stopReader()
-        #if os(macOS)
-        hotKey = nil
-        #endif
+        platform.stop()
         Task {
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             finish()

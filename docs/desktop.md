@@ -1,6 +1,6 @@
 # 桌面前端：截图、资料与手动上传
 
-`Qiyi.app` 是个人助手的 Qt 桌面前端。Qt 界面位于 `apps/desktop/qt`，本地桌面后端位于 `apps/desktop/src`，截图、Agent 会话与资料库组件位于 `apps/capture`。代码、构建和运行均独立于其他项目。无需启动网页、bridge、daemon 或本机服务器即可截图、保存和提问。
+`Qiyi.app` 是个人助手的 Qt 桌面前端。Qt 界面位于 `apps/desktop/qt`，本地桌面后端位于 `apps/desktop/src`，截图和资料库组件位于 `apps/capture`，AI 接口及提供方适配位于 `apps/ai/src`。代码、构建和运行均独立于其他项目。无需启动网页、bridge、daemon 或本机服务器即可截图、保存和提问。
 
 ## 启动
 
@@ -16,9 +16,11 @@ npm ci
 ./start-desktop.command
 ```
 
-需要 Node.js 24 或项目支持的更新版本、Swift、Qt 6 Widgets、CMake 与 C++17 编译器。打包包含 Qt 库、Swift helper 和桌面后端 JS；Node.js 使用本机安装。请将 `Qiyi.app` 留在 `personal-assistant` 目录，默认数据位于该目录内的 `data/`。修改源码后重新构建。Swift、Qt 和应用打包的临时产物统一位于 `.local/`。
+两端需要 Node.js 24 或项目支持的更新版本、Qt 6 Widgets、CMake 与 C++17 编译器。只有 macOS 额外需要 Swift 6 或更新版本；Linux 构建和运行都不需要 Swift。macOS 打包包含 Qt 库、原生 Swift helper 和共用 Node 服务；Node.js 使用本机安装。请将 `Qiyi.app` 留在 `personal-assistant` 目录，默认数据位于该目录内的 `data/`。修改源码后重新构建，临时产物统一位于 `.local/`。
 
-Linux 可运行 `build-desktop.sh`、`start-desktop.sh`。Windows 可用 Qt/Swift/Node 工具链构建，并通过 Qt 的 `--backend` 与可重复的 `--backend-arg` 指定 Node 和桌面入口。当前仅验证 macOS；Linux/Windows 截图及全局快捷键仍需平台适配，资料导入和记忆接口独立于这些功能。
+Linux 运行 `build-desktop.sh`、`start-desktop.sh`。除上述工具外，还需 Qt DBus 与 X11/XComposite 开发库；Ubuntu 可安装 `qt6-base-dev libx11-dev libxcomposite-dev libxext-dev cmake g++ dbus-x11`。X11 支持聚焦窗口截图和 Ctrl + Alt + S，要求桌面合成器提供窗口独立内容；Wayland 在 Screenshot portal 支持活动窗口目标时默认直接截图，无需选择窗口或区域，旧接口保留系统选择器并显示原因。全局快捷键通过 GlobalShortcuts portal 注册，实际按键由系统确认。缺少 portal 后端或未绑定快捷键时，界面显示具体原因。平台接口、依赖与验证方式见 [截图组件](capture.md)。Windows 原生平台仍需适配。
+
+GNOME Shell 50 的 Wayland 用户可单独安装 [GNOME 截图插件](../plugins/gnome-window-capture/README.md)，让只有旧版 portal 的桌面也直接截取活动窗口。插件在 `plugins/` 下独立管理，首次安装需重新登录并启用，再重启应用加载新的平台适配；后续启停插件可刷新截图状态。应用不自动安装插件，插件停用后继续使用系统选择器。
 
 ## 本地与服务器的边界
 
@@ -38,9 +40,11 @@ Linux 可运行 `build-desktop.sh`、`start-desktop.sh`。Windows 可用 Qt/Swif
 
 ## 使用流程
 
-主界面的「资料与对话」提供可调宽度的资料列表和阅读区；「个人记忆」单独管理本地与服务器记忆。右上角「设置」可展开 Agent 配置、截图权限和本地资料文件夹入口，日常使用时可收起。
+主界面使用固定侧栏导航：「资料工作台」提供可调宽度的资料列表和阅读区，「资料问答」进入对话，「个人记忆」管理本地与服务器记忆。左下角「偏好与设置」可展开外观、Agent 配置、截图权限和本地资料文件夹入口。较窄窗口展开设置时会暂时收起资料列表，关闭设置即可恢复；未发送的输入和配置草稿会保留。
 
-1. 在「资料与对话」中按 Control + Option + S 截图，或导入图片、保存文本。
+外观支持「跟随系统（默认）」「浅色」「深色」，选择立即生效并保存在本机。跟随系统会随系统明暗变化自动切换。桌面与网页采用独立偏好；前端的 MVVM 边界、主题实现与后续 UI 替换方式见 [界面架构](ui-architecture.md)。
+
+1. 在「资料与对话」中截图，或导入图片、保存文本。macOS 快捷键为 Control + Option + S，X11 为 Ctrl + Alt + S；Wayland 使用系统确认的快捷键，优先直接截取活动窗口。点击直接截图按钮后有三秒时间切换到目标窗口。
 2. 选择资料，点击「整理为个人记忆」。检查并编辑标题、类别、概述、正文和确认状态。原始图片/文本保持关联，保存只影响本地。
 3. 也可以在「个人记忆」中直接新增不带原件的本地记忆。AI 资料概述不会自动变成已确认的个人事实。
 4. 需要共享时，选择一条**已确认**记忆，点击「上传所选记忆」。预览目标服务器、文字、概述和原件；图片显示预览，文本原件显示完整内容。
@@ -49,9 +53,57 @@ Linux 可运行 `build-desktop.sh`、`start-desktop.sh`。Windows 可用 Qt/Swif
 
 持久问答会使用当前本地已确认记忆（最多 30 条）；临时读图只接收固定提示词与当前截图，不接收个人记忆或历史对话。查询不发送到个人助手服务器。服务器列表是管理视图，不自动合并回本地记忆。服务器已有 MCP 继续为其他 Agent 提供已确认的服务器个人上下文。
 
-右上角「设置 → 临时读图 Agent」可独立选择读图程序、参数与 Codex 思考深度，点击「保存读图设置」不启动模型。后续每份截图或导入资料会启动一个临时 Agent，使用固定提示词生成概述，直接写入 `data/capture/library/summaries/<资料 UUID>.md` 后通知资料库刷新。临时 Agent 随后退出，输出不自动进入持久对话。资料详情可以「打开概述文件」。新安装未保存读图设置时只保存原件；旧安装会从原有启动配置生成独立读图配置。
+读图默认使用 Codex Luna（`gpt-6-luna`）与中等（`medium`）思考强度，截图或导入后直接自动生成概述，无需保存设置、点击生成按钮或启动持久 Agent。每份资料使用独立临时会话与固定提示词，概述写入 `data/capture/library/summaries/<资料 UUID>.md` 后刷新界面。临时 Agent 随后退出，输出不自动进入持久对话。资料详情可以「打开概述文件」。
+
+左下角「偏好与设置 → 临时读图 Agent」可独立修改程序、模型、参数和思考强度，已有的明确设置继续保留。若本地未安装 Codex、登录失效或模型不可用，工具会保留原件、显示具体原因并自动展开设置；修正并保存后会自动重试本次失败的资料。没有失败资料时，保存设置不会启动模型。历史未处理资料仍可手动生成，失败后也可使用重试按钮。
 
 在资料问答顶部点击「启动 Agent」后可发送提问；问答配置改动在启动新会话时生效。持久 Agent 优先查阅概述文件，需要细节或核对原件时才读取对应图片或原文。「停止」只停止持久问答，不影响临时读图；退出软件会停止两者。输入框支持 Command + Enter（其他平台为 Control + Enter）提问，Enter 换行；「保存为资料」随时可用。资料列表显示整理状态、来源与时间；搜索无匹配时可清除搜索恢复列表。图片预览随阅读区宽度等比例缩放，需要细看时可打开原始文件。Agent 回复进度只在有内容时显示。
+
+每份资料的分析状态会独立更新：待配置、待分析、排队中、启动中、分析中、待回应、保存中、已整理、失败或已中断。选中资料后，详情页显示当前阶段耗时、排队位置以及失败或中断原因；正在处理时会禁用重复生成按钮。读图设置变更、应用退出或服务中断后，未完成任务显示「已中断」，可点击「重试资料概述」。旧的待分析资料不会因保存设置或重启应用而自动加入队列。
+
+## 语音和 AI 提供方
+
+在「偏好与设置」的持久问答或临时读图设置选择提供方。`codex` 使用本机 Codex CLI 的登录状态，`openai` 和 `deepseek` 分别使用 OpenAI 与 DeepSeek 的 API。通过启动桌面程序的环境提供 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY`。也可以使用优先级更高的 `QIYI_OPENAI_API_KEY` 或 `QIYI_DEEPSEEK_API_KEY`。这两个项目前缀变量不会传给 Codex、Pi 或 dsh 子进程。密钥不会写入桌面设置。
+
+`openai` 默认为 `gpt-5-mini`，`deepseek` 默认为 `deepseek-flash`。可在设置中指定模型，或用 `QIYI_OPENAI_MODEL`、`QIYI_DEEPSEEK_MODEL` 修改各自的默认值。临时读图需要选择支持图片输入的模型。
+
+Linux 语音需要正在运行的 PipeWire 和 `pw-record`、`pw-play`，Ubuntu 上这两个命令由 `pipewire-bin` 提供。从设置了 OpenAI API 密钥的终端运行 `./start-desktop.sh`，点击「语音对话」开始，点击「停止语音」释放麦克风。GPT-Live 使用 `gpt-live-1.1`，可通过 `QIYI_GPT_LIVE_MODEL` 与 `QIYI_GPT_LIVE_VOICE` 选择模型和声音。Linux 音频适配使用默认麦克风和扬声器。人声检测不能区分说话者，旁人说话或扬声器回声可能触发连接，使用耳机可减少回声。macOS 暂未接入语音设备。
+
+点击「语音对话」后，本机用 WebRTC VAD 检测人声。检测到说话才连接所选的语音服务，并保留短暂的前后语音缓冲以免吞字。会话连接期间，用程序生成的静音维持空闲帧，麦克风的长时间静音或环境声不上传。模型播报和后台问答完成、再空闲约 5 秒后断开云端会话，本地麦克风继续等待下一句。再次检测到说话会新建会话，并用短段文字转写延续上下文。音频缓冲和跨连接转写保存在内存，点击「停止语音」即释放。需要查阅资料时，语音模型把请求交给本地问答 Agent。首次委派会按已保存的问答设置启动 Agent；应用已有问答会话时会复用。界面显示完整答复，语音模型播报简短结果。委派问答沿用本地问答记录。可使用 Codex、OpenAI API 或 DeepSeek 作为问答 Agent。语音用量由 OpenAI API 计费。停止语音会取消由该会话发起的后台问答。有效个人记忆发生变化或手动更换问答 Agent 时，程序会结束当前语音会话，避免旧通话中的转写进入新的上下文。
+
+每次建立云端连接（含空闲后的重连）时，桌面会把系统提示词及一份文字背景快照发送给所选语音服务。快照包含已确认的本地个人记忆节选、资料总数、选中资料、最近一次窗口截图，以及最多三份其他近期资料的来源、时间和概述节选。语音中说“这张图”可以核对当前选中的资料，说“刚截的图”可以核对最近归档的窗口截图，说“看看当前窗口”会触发一次系统截图。支持视觉的问答 Agent 可直接读取指定原图，包括还在生成概述的图片。仅支持文字的问答提供方使用读图概述。
+
+语音通过独立的 WebSocket 按 20 毫秒一帧发送，资料问答和读图继续走异步请求。句首补录会填回尚未发送的时间片。等待握手或发送赶不上采集时，本地只保留最近约 1 秒的音频。网络发送缓冲拥堵时，语音跳过当下无法发送的片段，恢复后继续发送。连接慢时，最早说的部分可能需要重说。
+
+在桌面资料目录的 `voice-settings.json` 设置语音策略、超时和麦克风音量阈值。默认路径是 `data/capture/voice-settings.json`，首次启动语音时会自动创建。例如：
+
+```json
+{
+  "strategy": "realtime",
+  "instructions": "我主要用语音讨论软件开发。请用中文，先说结论。",
+  "activeIdleSeconds": 5,
+  "responseWaitSeconds": 15,
+  "minInputDbfs": -60
+}
+```
+
+可选的 `instructions` 会追加到语音系统提示词，适合填写长期背景、称呼或回答偏好，最多 2000 个字符。保存后重新开启语音生效。
+
+`strategy` 可以是 `gpt-live` 或 `realtime`，旧配置缺少此字段时使用 `gpt-live`。Realtime 默认使用 `gpt-realtime-2.1-mini`，可用 `QIYI_REALTIME_MODEL` 与 `QIYI_REALTIME_VOICE` 覆盖。它使用同一 OpenAI API 密钥，音频按 token 用量计费，输入转写和问答 Agent 另计。两个策略都支持本地人声唤醒、空闲断开和委派资料问答。Realtime 会在检测到插话时清除未播放的声音。
+
+`activeIdleSeconds` 和 `responseWaitSeconds` 都接受正数秒。提交语音后，等待云端转写或回复音频时使用独立的回复等待时间，默认 `15` 秒。超过该时间没有进展时，界面会提示超时，并断开云端连接。本地麦克风继续检测下一句。回复正常播完后，按 `activeIdleSeconds` 断开。
+
+`minInputDbfs` 默认是 `-60`。本机每 20 毫秒测量一次麦克风音频的 RMS（相对数字满刻度）。低于阈值的原始音频在本地舍弃，已连接时用生成的静音保持话轮时序。数值越接近 0，过滤越强。声音偏轻时可以降低阈值，也可以设为 `null` 关闭音量过滤。保存配置后停止并重新开启语音即可生效，无需重启桌面程序。
+
+语音按钮旁的状态标记显示云端连接。会话建立后显示 **Active**，尚未连接或连接结束时显示 **Disconnect**。本地麦克风等待下一句时也会显示 **Disconnect**。**Standby** 用于云端待机，当前两种策略空闲后直接从 **Active** 变为 **Disconnect**。
+
+在 **Active** 期间，输入框下方显示本次连接最近达到的进度，包括等待人声、已提交语音、收到转写和收到回复音频。「已收到回复音频」同时显示本次连接累计收到的非全静音音频时长和数字峰值，便于排查回复太短、音量太低或播放链路问题。Linux 播放流在开始或从空闲恢复时会先写 120 毫秒静音，给音频设备留出准备时间。
+
+启动语音后，本地诊断日志写到捕获资料目录的 `voice-debug.jsonl`，默认路径为 `data/capture/voice-debug.jsonl`。可运行 `tail -F data/capture/voice-debug.jsonl` 查看。每条记录包含时间和本地运行编号，同一运行中的云端连接另有序号。重点查看 `cloud.first_reply_audio`、`pipewire.playback_write_complete` 和 `pipewire.playback_route`，分别表示已收到回复 PCM、本地播放管道完成写入和 PipeWire 链接状态。写入完成表示操作系统接收了数据，耳机是否出声还要结合输出设备判断。
+
+日志权限为 `0600`，按约 1 MiB 滚动，保留当前文件和一份 `.1`。日志仅记录状态、编号和测量值，音频内容、转写和 API 密钥留在各自原有的处理路径中。
+
+蓝牙耳机可分别保存媒体和通话音量。若能听到音乐，开启语音后却听不到回复，可在语音开启时调高系统输出音量。Linux 播放时会检查输出设备当前使用的路由。若检测到输出已静音或所有输出声道的音量均为 0，界面会在「已收到回复音频」旁提示。日志中的 `pipewire.playback_device_route` 记录当前路由的静音状态、最大声道增益和是否处于蓝牙通话模式。
 
 ## 服务器配置
 
@@ -74,7 +126,7 @@ Linux 可运行 `build-desktop.sh`、`start-desktop.sh`。Windows 可用 Qt/Swif
 
 ## 实现边界
 
-Qt 经本机 JSONL 调用 `apps/desktop/src/main.ts`，桌面后端在本机复用 `AssistantService` 管理记忆，并通过 `apps/capture` 构建的 `qiyi-capture-service` 子进程处理截图和资料问答。它不提供任意服务器 RPC 转发；上传必须先产生内容快照再明确提交。平台服务的说明见 [截图组件](capture.md)。
+Qt 经本机 JSONL 调用 `apps/desktop/src/main.ts`，桌面后端在本机复用 `AssistantService` 管理记忆，再通过 Node 资料服务 `apps/capture/src/main.ts` 处理资料、概述与 Agent 问答。系统操作经平台接口转给 Linux Qt 辅助程序或 macOS 原生 Swift helper。它不提供任意服务器 RPC 转发；上传必须先产生内容快照再明确提交。平台服务的说明见 [截图组件](capture.md)。
 
 新增服务器 RPC：`memories.list`、`memories.get`、`memories.upload`、`memories.attachment`。上传需要管理身份，未暴露到 MCP 写工具中。原件按 SHA-256 存储；客户端不能指定服务器文件路径。业务 JSON 导出含原件元数据，不内嵌原件字节；完整备份需要同时备份 SQLite 和 `assets/`。
 
@@ -84,6 +136,6 @@ Qt 经本机 JSONL 调用 `apps/desktop/src/main.ts`，桌面后端在本机复�
 
 运行 `./test-desktop.sh`。测试使用临时数据库、合成图片、本地测试服务器和模拟 Agent，不读取或上传用户资料。覆盖本地默认不联网、选中上传、原件完整性、重启后显式重试、版本冲突、删除、当前个人上下文和真实 Qt 点击流程。
 
-该脚本也运行 Swift 组件测试和 Python 服务接口测试。Qt 测试环境变量统一使用 `QIYI_` 前缀；具体参数见 `test-desktop.sh`。自定义启动时，`--data-dir` 指定截图资料目录，`--local-dir` 指定本地个人记忆目录，`--no-hotkey` 禁用快捷键注册。
+该脚本也运行 Python 服务接口测试；macOS 额外运行 Swift 组件测试，Linux 不调用 Swift。Qt 测试环境变量统一使用 `QIYI_` 前缀；具体参数见 `test-desktop.sh`。自定义启动时，`--data-dir` 指定截图资料目录，`--local-dir` 指定本地个人记忆目录，`--no-hotkey` 禁用快捷键注册。
 
 真实远端服务器、账号和在线模型效果不属于这些离线验证；首次真实截图仍需授予 macOS 权限。

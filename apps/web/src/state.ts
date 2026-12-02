@@ -1,5 +1,5 @@
-import { createContext, useContext } from 'react';
 import type { Snapshot } from '@qiyi/contracts';
+import { createContext, useContext } from 'react';
 import type { LocalStatus } from './api.js';
 
 export type Page = 'overview' | 'memories' | 'sources' | 'actions' | 'context' | 'settings';

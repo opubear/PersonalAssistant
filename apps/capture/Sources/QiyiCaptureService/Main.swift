@@ -1,9 +1,5 @@
 import Foundation
-#if os(macOS)
-import AppKit
-#elseif canImport(Glibc)
-import Glibc
-#endif
+import QiyiPlatform
 
 @main
 enum ServiceMain {
@@ -19,20 +15,13 @@ enum ServiceMain {
             FileHandle.standardError.write(Data("用法：qiyi-capture-service --directory <文件夹> [--no-hotkey]\n".utf8))
             exit(2)
         }
-        #if !os(Windows)
-        // This executable owns its signal policy. A closed UI pipe is normal
-        // shutdown, not a reason to crash before stopping child agents.
-        signal(SIGPIPE, SIG_IGN)
-        #endif
+        PlatformRuntime.prepare()
         let directory = URL(fileURLWithPath: args[1], isDirectory: true).standardizedFileURL
         do { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
         catch { FileHandle.standardError.write(Data(error.localizedDescription.utf8)); exit(1) }
-        #if os(macOS)
-        let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
-        #endif
         let writer = DispatchQueue(label: "qiyi-capture.service.stdout")
-        let service = SnapService(directory: directory, emit: { record in
+        let platform = PlatformRuntime.makeCapturePlatform(directory: directory)
+        let service = SnapService(directory: directory, platform: platform, emit: { record in
             writer.async {
                 do {
                     var data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
@@ -62,10 +51,6 @@ enum ServiceMain {
             }
             DispatchQueue.main.async { service.shutdown() }
         }
-        #if os(macOS)
-        withExtendedLifetime(service) { app.run() }
-        #else
-        dispatchMain()
-        #endif
+        PlatformRuntime.run(keepingAlive: service)
     }
 }

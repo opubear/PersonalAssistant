@@ -21,7 +21,7 @@ struct FileScreenshotStoreTests {
         let second = try await store.save(screenshot)
 
         #expect(first.fileURL != second.fileURL)
-        #expect(first.fileURL.deletingLastPathComponent().standardizedFileURL == output.standardizedFileURL)
+        #expect(first.fileURL.deletingLastPathComponent().standardizedFileURL.path == output.standardizedFileURL.path)
         #expect(try Data(contentsOf: first.fileURL) == png)
         #expect(try Data(contentsOf: second.fileURL) == png)
         #expect(first.byteCount == png.count)

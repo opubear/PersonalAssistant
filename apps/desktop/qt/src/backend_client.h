@@ -1,25 +1,19 @@
 #pragma once
 #include <QHash>
 #include <QJsonObject>
-#include <QObject>
+#include "backend_gateway.h"
 #include <QProcess>
 #include <functional>
 
-class BackendClient final : public QObject {
+class BackendClient final : public BackendGateway {
     Q_OBJECT
 public:
-    using Reply = std::function<void(const QJsonValue &, const QString &)>;
     explicit BackendClient(QObject *parent = nullptr);
     ~BackendClient() override;
-    void start(const QString &executable, const QString &directory, bool hotkey = true, const QStringList &prefix = {});
-    void request(const QString &method, const QJsonObject &params, Reply reply = {});
-    void shutdown();
-    bool isRunning() const;
-signals:
-    void connected(const QJsonObject &initialState);
-    void eventReceived(const QString &name, const QJsonObject &data);
-    void disconnected(const QString &reason);
-    void stopped();
+    void start(const QString &executable, const QString &directory, bool hotkey = true, const QStringList &prefix = {}) override;
+    void request(const QString &method, const QJsonObject &params, Reply reply = {}) override;
+    void shutdown() override;
+    bool isRunning() const override;
 private:
     void consume();
     void failPending(const QString &reason);

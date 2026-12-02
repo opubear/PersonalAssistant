@@ -11,7 +11,9 @@ export class CaptureClient {
   onExit: (error: Error) => void = () => {};
 
   constructor(executable: string, directory: string, hotkey: boolean) {
-    this.child = spawn(executable, ['--directory', directory, ...(hotkey ? [] : ['--no-hotkey'])], { cwd: directory, stdio: 'pipe', shell: false });
+    this.child = spawn(executable, ['--directory', directory, ...(hotkey ? [] : ['--no-hotkey'])], {
+      cwd: directory, stdio: 'pipe', shell: false, env: { ...process.env, QIYI_NODE_EXECUTABLE: process.execPath },
+    });
     this.ended = new Promise(resolve => this.child.once('close', () => resolve()));
     this.child.stdout.on('data', (data: Buffer) => this.consume(data));
     this.child.stderr.on('data', (data: Buffer) => process.stderr.write(data));

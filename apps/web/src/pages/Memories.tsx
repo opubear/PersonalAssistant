@@ -1,64 +1,40 @@
-import { useState } from 'react';
+import { categoryLabels } from '@qiyi/contracts';
 import {
   ArrowRight,
-  Plus,
-  Sparkles,
-  Fingerprint,
-  Database,
-  Waypoints,
-  Search,
-  Leaf,
-  ArrowUpRight,
   CircleCheck,
+  Database,
   Clock3,
+  Fingerprint,
+  Leaf,
+  Plus,
+  Search,
+  Sparkles,
+  Waypoints,
 } from 'lucide-react';
-import { categoryLabels, type Memory } from '@qiyi/contracts';
-import { useAssistant } from '../state.js';
 import { Empty, MemoryCard, MemoryEditor, PageTitle } from '../components.js';
-import { client, formatTime } from '../api.js';
+import { formatTime } from '../format.js';
+import { useMemoriesViewModel } from '../viewmodels/useMemoriesViewModel.js';
+import { useOverviewViewModel } from '../viewmodels/useOverviewViewModel.js';
 
 export function Overview() {
-  const { snapshot, navigate, mutate, busy } = useAssistant();
-  const [editor, setEditor] = useState<Memory | 'new' | null>(null);
-  const confirmed = snapshot.memories.filter((memory) => memory.status === 'confirmed');
-  const pending = snapshot.memories.filter((memory) => memory.status === 'proposed');
-  const recent = snapshot.memories.filter((memory) => memory.status !== 'rejected').slice(0, 4);
-  const stats = [
-    {
-      label: '已确认的记忆',
-      value: confirmed.length,
-      note: '逐渐清晰的你',
-      icon: Fingerprint,
-      page: 'memories' as const,
-    },
-    {
-      label: '等待你的确认',
-      value: pending.length,
-      note: '每个判断都由你决定',
-      icon: Sparkles,
-      page: 'memories' as const,
-    },
-    {
-      label: '收集的原始信息',
-      value: snapshot.observationCount,
-      note: `${snapshot.pendingAnalysis} 条等待分析`,
-      icon: Database,
-      page: 'sources' as const,
-    },
-    {
-      label: '已启用的信息源',
-      value: snapshot.sources.filter((source) => source.enabled).length,
-      note: `${snapshot.devices.length} 个已注册设备`,
-      icon: Waypoints,
-      page: 'sources' as const,
-    },
-  ];
+  const {
+    analyzePending,
+    snapshot,
+    navigate,
+    busy,
+    editor,
+    setEditor,
+    confirmed,
+    pending,
+    recent,
+    stats,
+  } = useOverviewViewModel();
   return (
     <>
       <PageTitle
         eyebrow="YOUR PERSONAL SPACE"
-        title="让每一次对话，更懂你一点。"
-        description="把日常里的习惯、偏好与想法，慢慢整理成属于你的记忆。"
+        title="记忆工作台"
+        description="收集日常线索，确认关于你的理解，在需要时随手使用。"
         actions={
           <button className="button primary" onClick={() => setEditor('new')}>
             <Plus size={17} /> 添加记忆
@@ -68,41 +44,66 @@ export function Overview() {
       <section className="hero">
         <div className="hero-copy">
           <span className="hero-label">
-            <span /> 记忆正在生长
+            <Leaf size={16} /> 属于你的记忆，持续积累
           </span>
-          <h2>不必每次，都从自我介绍开始。</h2>
-          <p>
-            连接日常对话，发现属于你的细节。
+          <h2>
+            少一点重复介绍，
             <br />
-            将确认后的记忆交给 AI，让帮助更合心意。
+            多一点心有灵犀。
+          </h2>
+          <p>
+            从一段对话、一条手记开始。
+            <br />
+            把你确认过的理解，带进每一次新的对话。
           </p>
-          <button className="hero-link" onClick={() => navigate('sources')}>
-            连接一个信息来源 <ArrowUpRight size={17} />
+          <button className="button primary" onClick={() => setEditor('new')}>
+            <Plus size={17} /> 记下一件关于你的事
           </button>
         </div>
-        <div className="memory-orbit" aria-hidden="true">
-          <div className="orbit orbit-one" />
-          <div className="orbit orbit-two" />
-          <div className="orbit orbit-three" />
-          <div className="orbit-center">
-            <Leaf size={42} strokeWidth={1.1} />
-          </div>
-          <span className="orbit-dot dot-one" />
-          <span className="orbit-dot dot-two" />
-          <span className="orbit-chip chip-one">你的偏好</span>
-          <span className="orbit-chip chip-two">日常习惯</span>
-          <span className="orbit-chip chip-three">未来计划</span>
-          <span className="orbit-caption">A LITTLE MORE YOU, EVERY DAY.</span>
+        <div className="workflow" aria-label="记忆使用流程">
+          <button onClick={() => navigate('sources')}>
+            <span className="workflow-icon">
+              <Waypoints size={21} />
+            </span>
+            <span>
+              <strong>收集线索</strong>
+              <small>
+                {snapshot.sources.length
+                  ? `${snapshot.sources.length} 个信息来源`
+                  : '导入对话，或添加一条手记'}
+              </small>
+            </span>
+          </button>
+          <button onClick={() => navigate('memories')}>
+            <span className="workflow-icon">
+              <CircleCheck size={21} />
+            </span>
+            <span>
+              <strong>确认记忆</strong>
+              <small>
+                {pending.length ? `${pending.length} 条新线索等你确认` : '让每一条理解准确、可信'}
+              </small>
+            </span>
+          </button>
+          <button onClick={() => navigate('context')}>
+            <span className="workflow-icon">
+              <Fingerprint size={21} />
+            </span>
+            <span>
+              <strong>带入新对话</strong>
+              <small>{confirmed.length} 条已确认记忆可供使用</small>
+            </span>
+          </button>
         </div>
       </section>
       <div className="stats-grid">
-        {stats.map(({ label, value, note, icon: Icon, page }) => (
+        {stats.map(({ label, value, note, kind, page }) => (
           <button className="stat" key={label} onClick={() => navigate(page)}>
             <div>
               <span>{label}</span>
-              <Icon size={18} strokeWidth={1.6} />
+              <StatIcon kind={kind} />
             </div>
-            <strong>{String(value).padStart(2, '0')}</strong>
+            <strong>{value}</strong>
             <small>{note}</small>
           </button>
         ))}
@@ -206,9 +207,7 @@ export function Overview() {
             <button
               className="text-button"
               disabled={busy || !snapshot.system.aiConfigured || !snapshot.pendingAnalysis}
-              onClick={() =>
-                void mutate(() => client.call('analysis.run', {}), '分析完成，请确认新资料')
-              }
+              onClick={analyzePending}
             >
               <Sparkles size={14} />{' '}
               {snapshot.system.aiConfigured ? '分析待处理信息' : '配置模型后开启分析'}{' '}
@@ -228,25 +227,23 @@ export function Overview() {
 }
 
 export function Memories() {
-  const { snapshot } = useAssistant();
-  const [editor, setEditor] = useState<Memory | 'new' | null>(null);
-  const [category, setCategory] = useState('all');
-  const [status, setStatus] = useState('all');
-  const [query, setQuery] = useState('');
-  const items = snapshot.memories.filter(
-    (memory) =>
-      (category === 'all' || memory.category === category) &&
-      (status === 'all' || memory.status === status) &&
-      [memory.title, memory.content, ...memory.tags]
-        .join(' ')
-        .toLowerCase()
-        .includes(query.toLowerCase()),
-  );
+  const {
+    snapshot,
+    editor,
+    setEditor,
+    category,
+    setCategory,
+    status,
+    setStatus,
+    query,
+    setQuery,
+    items,
+  } = useMemoriesViewModel();
   return (
     <>
       <PageTitle
         eyebrow="YOUR MEMORY LIBRARY"
-        title="关于你的，每一个细节。"
+        title="个人记忆"
         description="确认、修正或放下。你的个人资料始终由你决定。"
         actions={
           <button className="button primary" onClick={() => setEditor('new')}>
@@ -330,4 +327,14 @@ export function Memories() {
       )}
     </>
   );
+}
+
+function StatIcon({ kind }: { kind: 'fingerprint' | 'sparkles' | 'database' | 'waypoints' }) {
+  const Icon = {
+    fingerprint: Fingerprint,
+    sparkles: Sparkles,
+    database: Database,
+    waypoints: Waypoints,
+  }[kind];
+  return <Icon size={18} strokeWidth={1.6} />;
 }
