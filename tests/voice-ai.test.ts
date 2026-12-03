@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { statSync } from 'node:fs';
 import { mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -17,6 +17,7 @@ import { ApiConversation } from '../apps/ai/src/api-conversation.js';
 import { GptLive } from '../apps/ai/src/gpt-live.js';
 import {
   type VoiceBackground,
+  type VoiceLive,
   type VoiceLiveEvents,
   type VoiceTranscript,
 } from '../apps/ai/src/voice-live.js';
@@ -195,36 +196,68 @@ test('GPT-Live starts before audio, correlates delegation results, and discards 
 const speechFrame = Buffer.alloc(960, 42);
 const quietFrame = Buffer.alloc(960, 3);
 
-test('the audio buffer replaces pending silence without replaying sent frames and expires old speech', () => {
-  const input = new RealtimeAudioBuffer();
-  input.push([quietFrame], 0);
-  input.push([], 20);
-  input.push([], 40);
-  assert.equal(input.take(60), quietFrame);
-  input.push([quietFrame, speechFrame, speechFrame, speechFrame], 60);
-  assert.equal(input.take(79), undefined);
-  for (const now of [80, 100, 120]) assert.equal(input.take(now), speechFrame);
-  assert.equal(input.take(140), undefined);
-  assert.equal(input.hasAudio, false);
+function numberedFrame(id: number, speech = true) {
+  const frame = Buffer.from(speech ? speechFrame : quietFrame);
+  frame.writeUInt16LE(id, 2);
+  return frame;
+}
 
-  input.push([speechFrame], 200);
-  input.push([quietFrame], 1180);
-  assert.equal(input.take(1200), undefined);
-  assert.equal(input.take(1240), quietFrame);
-  assert.equal(input.hasAudio, false);
+// Zero is generated silence. Only silence outside the utterance is allowed.
+function assertContinuousFrames(sent: number[], expected: number[]) {
+  const first = sent.findIndex((id) => id !== 0);
+  const last = sent.findLastIndex((id) => id !== 0);
+  assert.deepEqual(sent.slice(first, last + 1), expected);
+}
+
+test('microphone buffering evicts the oldest at 50 slots or 1000 ms, whichever comes first', () => {
+  const input = new RealtimeAudioBuffer();
+  const received: number[] = [];
+  const send = (frame: Buffer) => {
+    received.push(frame.readUInt16LE(2));
+    return true;
+  };
+  const silence = Buffer.alloc(960);
+  for (let id = 1; id <= 51; id++) input.push([numberedFrame(id)], 0);
+  for (let now = 200; now < 1000 && input.hasAudio(now); now += 20)
+    input.sendDue(now, silence, send);
+  assert.deepEqual(
+    received,
+    Array.from({ length: 50 }, (_, i) => i + 2),
+  );
+
+  received.length = 0;
+  input.push([numberedFrame(52)], 1000);
+  input.push([numberedFrame(53)], 1001);
+  input.sendDue(2000, silence, send);
+  assert.deepEqual(received, [53]);
+  assert.equal(input.hasAudio(2000), false);
 });
 
 test('a ready connection skips stale silence without clipping speech that crosses the handshake', () => {
   const input = new RealtimeAudioBuffer();
+  const sent: Buffer[] = [];
+  const silence = Buffer.alloc(960);
   input.push([speechFrame], 0);
   for (let now = 20; now <= 1000; now += 20) input.push([], now);
-  input.push([], 1020);
-  input.push([], 1040);
-  input.discardLeadingSilence(1040);
-  input.push([speechFrame, speechFrame, speechFrame], 1060);
-  assert.equal(input.take(1060), undefined);
-  for (const now of [1080, 1100, 1120]) assert.equal(input.take(now), speechFrame);
-  assert.equal(input.hasAudio, false);
+  input.discardLeadingSilence(1000);
+  assert.equal(input.hasAudio(1000), false);
+  const tick = (now: number) =>
+    input.sendDue(now, silence, (frame) => {
+      sent.push(frame);
+      return true;
+    });
+  // Capture pauses while the upload clock keeps ticking. All eight most
+  // recent slots can still be filled when the ninth capture confirms speech.
+  for (let now = 1020; now <= 1100; now += 20) tick(now);
+  assert.ok(sent.every((frame) => frame === silence));
+  const lead = Array.from({ length: 9 }, (_, i) => numberedFrame(i + 1));
+  input.push(lead, 1120);
+  for (let now = 1120; now <= 1300; now += 20) tick(now);
+  assertContinuousFrames(
+    sent.map((frame) => frame.readUInt16LE(2)),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9],
+  );
+  assert.equal(input.hasAudio(1300), false);
 });
 
 async function eventually(condition: () => boolean) {
@@ -278,6 +311,248 @@ function simulatedAudio() {
     },
   };
 }
+
+function clockedVoice(
+  t: TestContext,
+  createLive: () => VoiceLive,
+  settings = defaultVoiceSettings,
+) {
+  const hardware = simulatedAudio();
+  let now = 0;
+  const diagnostics: string[] = [];
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const voice = new VoiceSession(
+    hardware.platform,
+    createLive,
+    () => {},
+    async () => '',
+    {
+      detector: fixtureDetector,
+      loadSettings: () => settings,
+      diagnostic: (event) => diagnostics.push(event),
+    },
+  );
+  t.after(async () => {
+    await voice.stop();
+  });
+  return {
+    voice,
+    diagnostics,
+    capture: hardware.feed,
+    advanceTo(time: number) {
+      while (now < time) {
+        now++;
+        t.mock.timers.tick(1);
+      }
+    },
+    tick(frame?: Buffer, captureFirst = true) {
+      now += 20;
+      if (frame && captureFirst) hardware.feed(frame);
+      t.mock.timers.tick(20);
+      if (frame && !captureFirst) hardware.feed(frame);
+    },
+  };
+}
+
+for (const captureFirst of [false, true]) {
+  test(`connected voice preserves all nine lead frames with ${captureFirst ? 'capture' : 'send'} first`, async (t) => {
+    const sent: number[] = [];
+    const { voice, tick } = clockedVoice(t, () => ({
+      sampleRate: 24_000,
+      async start() {},
+      sendAudio(frame) {
+        sent.push(frame.readUInt16LE(2));
+        return true;
+      },
+      async close() {},
+    }));
+    await voice.start();
+    for (let i = 0; i < 3; i++) tick(numberedFrame(0), captureFirst);
+    await Promise.resolve();
+    assert.equal(voice.status().state, 'listening');
+    for (let i = 0; i < 24; i++) tick(numberedFrame(0, false), captureFirst);
+    for (let id = 1; id <= 9; id++) tick(numberedFrame(id, id > 6), captureFirst);
+    for (let i = 0; i < 12; i++) tick();
+    assertContinuousFrames(sent, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  });
+}
+
+for (const batchSize of [1, 2, 3]) {
+  test(`continuous speech stays paced with jitter and ${batchSize} captured frame(s) per delivery`, async (t) => {
+    const wire: number[] = [];
+    const speechTimes: number[] = [];
+    const { voice, advanceTo, capture } = clockedVoice(t, () => ({
+      sampleRate: 24_000,
+      async start() {},
+      sendAudio(frame) {
+        const id = frame.readUInt16LE(2);
+        wire.push(id);
+        if (id) speechTimes.push(performance.now());
+        return true;
+      },
+      async close() {},
+    }));
+    await voice.start();
+    const jitter = [0, 2, -1, 3, -3, 1, -2];
+    const totalFrames = 60;
+    for (let first = 1; first <= totalFrames; first += batchSize) {
+      const batch = (first - 1) / batchSize;
+      const arrival = (first + batchSize - 1) * 20 + jitter[batch % jitter.length]!;
+      // Run the independent upload clock while this PipeWire chunk is in transit.
+      advanceTo(arrival);
+      for (let i = 0; i < batchSize; i++) capture(numberedFrame(first + i));
+      await Promise.resolve();
+    }
+    advanceTo((totalFrames + 15) * 20);
+    assertContinuousFrames(
+      wire,
+      Array.from({ length: totalFrames }, (_, i) => i + 1),
+    );
+    for (let i = 1; i < speechTimes.length; i++)
+      assert.equal(speechTimes[i]! - speechTimes[i - 1]!, 20);
+  });
+}
+
+test('synchronous GPT-Live disconnect during upload only logs the preceding recoverable backpressure', async (t) => {
+  const socket = new TestSocket();
+  const { voice, tick, diagnostics } = clockedVoice(
+    t,
+    () => new GptLive({ apiKey: 'fixture' }, () => socket),
+  );
+  await voice.start();
+  for (let id = 1; id <= 3; id++) tick(numberedFrame(id));
+  socket.open();
+  socket.message({ type: 'session.started' });
+  await new Promise((done) => setImmediate(done));
+  assert.equal(voice.status().state, 'listening');
+  socket.bufferedAmount = 32 * 1024;
+  tick();
+  socket.bufferedAmount = 0;
+  tick();
+  socket.readyState = WebSocket.CLOSING;
+  tick();
+  assert.equal(voice.status().state, 'stopping');
+  await voice.stop();
+  assert.deepEqual(
+    diagnostics.filter((event) =>
+      [
+        'cloud.send_blocked',
+        'cloud.send_resumed',
+        'voice.failure',
+        'cloud.closing',
+        'cloud.closed',
+      ].includes(event),
+    ),
+    ['cloud.send_blocked', 'cloud.send_resumed', 'voice.failure', 'cloud.closing', 'cloud.closed'],
+  );
+});
+
+for (const handshakeMs of [0, 600]) {
+  test(`paced voice catches up after a ${handshakeMs} ms handshake and temporary backpressure`, async (t) => {
+    const ready = Promise.withResolvers<void>();
+    const sent: number[] = [];
+    let blocked = false;
+    const { voice, tick } = clockedVoice(t, () => ({
+      sampleRate: 24_000,
+      start: () => ready.promise,
+      sendAudio(frame) {
+        if (blocked) return false;
+        sent.push(frame.readUInt16LE(2));
+        return true;
+      },
+      async close() {},
+    }));
+    await voice.start();
+    const readyAt = 3 + handshakeMs / 20;
+    const steadyDepth = handshakeMs === 0 ? 3 : 9;
+    let peak = 0;
+    let caughtUpAt = 0;
+    for (let id = 1; id <= 55; id++) {
+      const before = sent.length;
+      peak = Math.max(peak, id - before);
+      tick(numberedFrame(id));
+      if (id === readyAt) {
+        assert.equal(sent.length, 0);
+        ready.resolve();
+        await ready.promise;
+      }
+      if (id === readyAt + 1) assert.equal(sent[0], 1);
+      assert.ok(sent.length - before <= 3);
+      if (!caughtUpAt && sent.length && id - sent.length === steadyDepth) caughtUpAt = id;
+      if (caughtUpAt) assert.equal(id - sent.length, steadyDepth);
+    }
+    assert.equal(peak, handshakeMs ? 34 : 4);
+    assert.equal(caughtUpAt - readyAt, handshakeMs ? 12 : 1);
+
+    blocked = true;
+    const beforeBlock = sent.length;
+    for (let id = 56; id <= 61; id++) tick(numberedFrame(id));
+    assert.equal(sent.length, beforeBlock);
+    blocked = false;
+    for (let id = 62; id <= 64; id++) tick(numberedFrame(id));
+    assert.equal(64 - sent.length, 9, 'the backlog is within one lead window after three ticks');
+    for (let i = 0; i < 12; i++) tick();
+    assertContinuousFrames(
+      sent,
+      Array.from({ length: 64 }, (_, i) => i + 1),
+    );
+  });
+}
+
+test('a closing connection buffers the next utterance and a stopped run discards pending audio', async (t) => {
+  const closed = Promise.withResolvers<void>();
+  const connections: number[][] = [];
+  const { voice, tick } = clockedVoice(
+    t,
+    () => {
+      const frames: number[] = [];
+      return {
+        sampleRate: 24_000,
+        async start() {
+          connections.push(frames);
+        },
+        sendAudio(frame) {
+          frames.push(frame.readUInt16LE(2));
+          return true;
+        },
+        async close() {
+          if (frames === connections[0]) await closed.promise;
+        },
+      };
+    },
+    { ...defaultVoiceSettings, responseWaitSeconds: 0.1 },
+  );
+  try {
+    await voice.start();
+    for (let id = 1; id <= 3; id++) tick(numberedFrame(id));
+    await Promise.resolve();
+    for (let i = 0; i < 15; i++) tick();
+    await Promise.resolve();
+    assert.equal(connections.length, 1);
+    assertContinuousFrames(connections[0]!, [1, 2, 3]);
+
+    for (let id = 4; id <= 33; id++) tick(numberedFrame(id, id >= 10));
+    assert.equal(connections.length, 1);
+    closed.resolve();
+    await new Promise((done) => setImmediate(done));
+    assert.equal(connections.length, 2);
+    for (let id = 34; id <= 48; id++) tick(numberedFrame(id));
+    assert.deepEqual(
+      connections[1],
+      Array.from({ length: 36 }, (_, i) => i + 4),
+    );
+    await voice.stop(); // Frames 40–48 are still queued.
+
+    await voice.start();
+    for (let id = 49; id <= 51; id++) tick(numberedFrame(id));
+    await Promise.resolve();
+    for (let i = 0; i < 12; i++) tick();
+    assertContinuousFrames(connections[2]!, [49, 50, 51]);
+  } finally {
+    closed.resolve();
+  }
+});
 
 test('local gate wakes only for sustained speech and keeps unrelated input off the connection', async () => {
   const hardware = simulatedAudio();

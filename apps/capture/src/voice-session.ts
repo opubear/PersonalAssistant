@@ -203,7 +203,13 @@ export class VoiceSession {
   }
 
   private connectIfNeeded(run: VoiceRun) {
-    if (!run.stream || run.cloud || !run.input.hasAudio || run.lifetime.signal.aborted) return;
+    if (
+      !run.stream ||
+      run.cloud ||
+      run.lifetime.signal.aborted ||
+      !run.input.hasAudio(performance.now())
+    )
+      return;
     try {
       const live = run.prepared ?? this.createLive(run.strategy);
       run.prepared = undefined;
@@ -356,16 +362,13 @@ export class VoiceSession {
   private tick(run: VoiceRun, cloud: LiveConnection) {
     if (!this.active(run, cloud)) return;
     const now = performance.now();
-    const frame = run.input.take(now);
-    const hasInput = frame?.some((byte) => byte !== 0);
-    if (hasInput) cloud.lastActivity = now;
     const pending = cloud.pendingReply;
     if (
       !cloud.responding &&
       !cloud.delegates &&
       now - Math.max(cloud.lastActivity, cloud.playbackUntil) >=
         (pending ? run.responseWaitMs : run.idleMs) &&
-      !run.input.hasAudio
+      !run.input.hasAudio(now)
     ) {
       run.gate?.endUtterance();
       void this.closeCloud(run, cloud, pending ? 'reply-timeout' : 'idle');
@@ -383,26 +386,31 @@ export class VoiceSession {
       return;
     }
     try {
-      // GPT-Live expects a continuous, paced stream. While the local gate is
-      // closed, generated zero samples keep turn detection working.
-      if (cloud.live.sendAudio(frame ?? run.silence)) {
-        if (cloud.audioBlockedSince !== undefined)
-          run.diagnostic?.('cloud.send_resumed', { connection: cloud.index });
-        cloud.audioBlockedSince = undefined;
-        if (hasInput) {
-          cloud.pendingReply ??= 'audioSubmitted';
-          this.reportProgress(cloud, 'audioSubmitted');
-        }
-      } else {
-        if (cloud.audioBlockedSince === undefined)
-          run.diagnostic?.('cloud.send_blocked', { connection: cloud.index });
-        cloud.audioBlockedSince ??= now;
-        if (now - cloud.audioBlockedSince >= audioStallTimeoutMs)
-          this.fail(run, new Error('语音上传持续阻塞，请检查网络后重新连接。'), 'upload-stall');
-      }
+      run.input.sendDue(now, run.silence, (pcm) => this.sendFrame(run, cloud, pcm, now));
     } catch (error) {
       this.fail(run, new Error('无法发送语音。', { cause: error }), 'upload-error');
     }
+  }
+
+  private sendFrame(run: VoiceRun, cloud: LiveConnection, pcm: Buffer, now: number) {
+    if (!cloud.live.sendAudio(pcm)) {
+      if (!this.active(run, cloud)) return false;
+      if (cloud.audioBlockedSince === undefined)
+        run.diagnostic?.('cloud.send_blocked', { connection: cloud.index });
+      cloud.audioBlockedSince ??= now;
+      if (now - cloud.audioBlockedSince >= audioStallTimeoutMs)
+        this.fail(run, new Error('语音上传持续阻塞，请检查网络后重新连接。'), 'upload-stall');
+      return false;
+    }
+    if (cloud.audioBlockedSince !== undefined)
+      run.diagnostic?.('cloud.send_resumed', { connection: cloud.index });
+    cloud.audioBlockedSince = undefined;
+    if (pcm !== run.silence && pcm.some((byte) => byte !== 0)) {
+      cloud.lastActivity = now;
+      cloud.pendingReply ??= 'audioSubmitted';
+      this.reportProgress(cloud, 'audioSubmitted');
+    }
+    return true;
   }
 
   private active(run: VoiceRun, cloud: LiveConnection) {

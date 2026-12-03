@@ -2,9 +2,8 @@ import type { FvadModule } from '@echogarden/fvad-wasm';
 
 export const audioFrameMs = 20;
 const startFrames = 3;
-const leadFrames = 9;
+export const speechLeadFrames = 9;
 const trailingFrames = 6;
-export const speechDetectionMs = startFrames * audioFrameMs;
 
 export interface SpeechDetector {
   isSpeech(pcm: Buffer): boolean;
@@ -95,7 +94,7 @@ export class SpeechGate {
       return [retained];
     }
     this.lead.push(retained);
-    if (this.lead.length > leadFrames) this.lead.shift();
+    if (this.lead.length > speechLeadFrames) this.lead.shift();
     this.hits = speech ? this.hits + 1 : 0;
     if (this.hits < startFrames) return [];
     const audio = this.lead;
