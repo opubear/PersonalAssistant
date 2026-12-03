@@ -4,6 +4,7 @@ import { statSync } from 'node:fs';
 import { mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { PNG } from 'pngjs';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AgentSession } from '../apps/ai/src/agent-session.js';
@@ -874,6 +875,120 @@ test('voice starts the saved Agent on demand and resolves selected, recent and l
   } finally {
     starting.resolve();
     await service.close();
+  }
+});
+
+test('screen voice shares the typed conversation and frame summaries, and releases its microphone with that screen', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'qiyi-screen-voice-'));
+  const hardware = simulatedAudio();
+  const png = PNG.sync.write({ width: 1, height: 1, data: Buffer.from([50, 0, 0, 255]) });
+  for (const [file, provider] of [
+    ['agent-settings.json', 'openai'],
+    ['reader-settings.json', 'deepseek'],
+  ] as const)
+    await writeFile(join(root, file), JSON.stringify({ provider, basePrompt: '' }));
+  t.mock.method(ApiConversation.prototype, 'start', async () => {});
+  const mainSessions = new Set<ApiConversation>();
+  const prompts: AgentPrompt[] = [];
+  const blocked = Promise.withResolvers<void>();
+  t.mock.method(
+    ApiConversation.prototype,
+    'respond',
+    async function (this: ApiConversation, prompt: AgentPrompt) {
+      if (this.provider === 'deepseek') return '当前画面概述';
+      mainSessions.add(this);
+      prompts.push(prompt);
+      assert.deepEqual(prompt.images, []);
+      assert.match(prompt.text, /当前画面概述/);
+      assert.match(prompt.text, /read_screen_frame/);
+      if (prompt.text.endsWith('取消这次')) {
+        blocked.resolve();
+        return new Promise<string>((_, reject) => {
+          prompt.signal!.addEventListener('abort', () => reject(prompt.signal!.reason), {
+            once: true,
+          });
+        });
+      }
+      return '完整屏幕答复';
+    },
+  );
+  const connections: VoiceLiveEvents[] = [];
+  const turns: Record<string, unknown>[] = [];
+  const service = new CaptureService(
+    root,
+    {
+      onShortcut() {},
+      onWarning() {},
+      onStatusChanged() {},
+      async initialize() {},
+      async close() {},
+      async status() {
+        assert.fail();
+      },
+      async requestPermission() {
+        assert.fail();
+      },
+      async capture() {
+        assert.fail('screen voice must use the existing sharing session');
+      },
+      openScreen: () => ({ capture: async () => png, close: async () => {} }),
+    },
+    (name, data) => {
+      if (name === 'screenVoiceTurn') turns.push(data);
+    },
+    false,
+    hardware.platform,
+    () => ({
+      sampleRate: 24000,
+      sendAudio: () => true,
+      async close() {},
+      async start(events, _, background) {
+        assert.equal(background?.screen, true);
+        assert.equal(background?.facts, undefined);
+        connections.push(events);
+      },
+    }),
+  );
+  try {
+    await assert.rejects(service.dispatch('voice/start', { screenSessionId: 'stale' }), /先开始/);
+    const { id } = (await service.dispatch('screen/start', {})) as { id: string };
+    const type = (text: string) => service.dispatch('screen/ask', { sessionId: id, text });
+    const speak = (text: string) =>
+      connections.at(-1)!.delegate!([{ role: 'user', text }], new AbortController().signal);
+    const startVoice = async () => {
+      const count = connections.length;
+      await service.dispatch('voice/start', { screenSessionId: id });
+      for (let i = 0; i < 30; i++) hardware.feed(voicedFrame(i));
+      await eventually(() => connections.length > count);
+    };
+    await type('文字首问');
+    await startVoice();
+    await service.dispatch('voice/stop', { screenSessionId: 'stale' });
+    assert.equal(hardware.closed(), 0);
+    assert.equal(await speak('这段怎么改'), '完整屏幕答复');
+    assert.deepEqual(turns, [
+      { sessionId: id, state: 'asking', question: '这段怎么改' },
+      { sessionId: id, state: 'answered', response: '完整屏幕答复', frameIds: [1] },
+    ]);
+    const interrupted = assert.rejects(speak('取消这次'));
+    await blocked.promise;
+    await service.dispatch('voice/stop', { screenSessionId: id });
+    await interrupted;
+    await type('接着讨论');
+    assert.equal(mainSessions.size, 1);
+    assert.deepEqual(
+      prompts.map((p) => p.history?.question),
+      ['文字首问', '这段怎么改', '取消这次', '接着讨论'],
+    );
+    assert.equal(hardware.closed(), 1);
+    await startVoice();
+    await service.dispatch('screen/stop');
+    assert.equal(hardware.closed(), 2);
+    await assert.rejects(speak('旧连接'));
+    assert.equal(((await service.dispatch('voice/status')) as { state: string }).state, 'stopped');
+  } finally {
+    await service.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
 

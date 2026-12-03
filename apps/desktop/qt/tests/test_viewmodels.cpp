@@ -1,5 +1,6 @@
 #include "viewmodels/desktop_view_model.h"
 #include "viewmodels/memory_view_model.h"
+#include "viewmodels/screen_view_model.h"
 #include "viewmodels/theme_view_model.h"
 #include <QSignalSpy>
 #include <QFile>
@@ -84,6 +85,32 @@ class ViewModelTests final : public QObject {
         const auto config = backend.take("reader/configure").params.value("configuration").toObject();
         QVERIFY(!config.contains("model"));
         QCOMPARE(config.value("reasoningEffort").toString(), "medium");
+    }
+    void screenVoiceQuestionsAndAnswersBelongToTheSharingSession() {
+        FakeBackend backend;
+        DesktopViewModel desktop(backend, "unused", "unused", false, {});
+        ScreenViewModel screen(backend);
+        backend.initialize();
+        emit backend.eventReceived("screenState", {{"id", "sharing-id"}, {"state", "sharing"}});
+        emit backend.eventReceived("voiceState", {{"state", "stopped"}, {"supported", true}});
+        desktop.toggleVoice(screen.id());
+        const auto request = backend.take("voice/start");
+        QCOMPARE(request.params.value("screenSessionId").toString(), screen.id());
+        QVERIFY(!request.params.contains("selectedId"));
+        QSignalSpy messages(&screen, &ScreenViewModel::message);
+        emit backend.eventReceived("screenVoiceTurn", {{"sessionId", "old"}, {"state", "asking"}, {"question", "旧问题"}});
+        QVERIFY(messages.isEmpty());
+        emit backend.eventReceived("screenVoiceTurn", {{"sessionId", screen.id()}, {"state", "asking"}, {"question", "看这里"}});
+        QVERIFY(screen.asking());
+        emit backend.eventReceived("screenVoiceTurn", {{"sessionId", screen.id()}, {"state", "answered"},
+                                   {"response", "答复"}, {"frameIds", QJsonArray{2}}});
+        QVERIFY(!screen.asking());
+        QCOMPARE(messages.size(), 2);
+        QCOMPARE(messages.at(0).at(1).toString(), "看这里");
+        QVERIFY(messages.at(1).at(0).toString().contains("#2"));
+        QCOMPARE(messages.at(1).at(1).toString(), "答复");
+        desktop.toggleVoice(screen.id());
+        QCOMPARE(backend.take("voice/stop").params.value("screenSessionId").toString(), screen.id());
     }
     void staleSelectionsAndDisconnectedRepliesCannotReplaceCurrentContent() {
         FakeBackend backend;

@@ -216,7 +216,7 @@ void DesktopViewModel::selectSource(const QString &id) {
         return;
     ++selectionRevision_;
     selectedId_ = id;
-    if (state_.ready && state_.voice.value("state").toString("stopped") != "stopped")
+    if (state_.ready && !state_.voice.contains("screenSessionId") && state_.voice.value("state").toString("stopped") != "stopped")
         backend_.request("voice/selectSource", {{"selectedId", id.isEmpty() ? QJsonValue{} : QJsonValue(id)}});
     readSelected();
     emit stateChanged();
@@ -280,7 +280,7 @@ void DesktopViewModel::saveText(const QString &text) {
 }
 void DesktopViewModel::ask(const QString &text) {
     if (!validText(text) || state_.agent != "ready" || state_.asking ||
-        state_.voice.value("state").toString("stopped") != "stopped")
+        (!state_.voice.contains("screenSessionId") && state_.voice.value("state").toString("stopped") != "stopped"))
         return;
     state_.asking = true;
     const auto session = sessionRevision_;
@@ -381,19 +381,24 @@ void DesktopViewModel::stopAgent() {
             emit failure(error);
     });
 }
-void DesktopViewModel::toggleVoice() {
+void DesktopViewModel::toggleVoice(const QString &screenSessionId) {
     if (!state_.ready || !state_.voice.value("supported").toBool() || state_.closing)
         return;
     const auto state = state_.voice.value("state").toString();
-    if (state == "stopping" || (state == "stopped" && state_.asking))
+    if (state == "stopping" || (state == "stopped" && state_.asking && screenSessionId.isEmpty()) ||
+        (state != "stopped" && state_.voice.value("screenSessionId").toString() != screenSessionId))
         return;
     const bool start = state == "stopped";
     const auto revision = ++voiceRevision_;
     const QString pendingState = start ? "starting" : "stopping";
     state_.voice.insert("state", pendingState);
+    if (start && !screenSessionId.isEmpty())
+        state_.voice.insert("screenSessionId", screenSessionId);
     emit stateChanged();
     QJsonObject params;
-    if (start && !selectedId_.isEmpty())
+    if (!screenSessionId.isEmpty())
+        params.insert("screenSessionId", screenSessionId);
+    else if (start && !selectedId_.isEmpty())
         params.insert("selectedId", selectedId_);
     backend_.request(start ? "voice/start" : "voice/stop", params,
                      [this, revision, pendingState](const QJsonValue &value, const QString &error) {
@@ -401,6 +406,7 @@ void DesktopViewModel::toggleVoice() {
                              return;
                          if (!error.isEmpty()) {
                              state_.voice.insert("state", "stopped");
+                             state_.voice.remove("screenSessionId");
                              emit failure(error);
                          } else if (state_.voice.value("state").toString() == pendingState) {
                              // The service can publish a newer state before the command reply is forwarded.

@@ -16,6 +16,8 @@ import {
 } from '../../ai/src/voice-live.js';
 import { PipeWireAudioPlatform, type AudioPlatform } from './audio-platform.js';
 import { createConversation } from '../../ai/src/provider.js';
+import { ScreenSession, screenOptions } from './screen-session.js';
+import { directScreenContext, SummaryScreenContext } from './screen-conversation.js';
 import { VoiceSession } from './voice-session.js';
 import { VoiceLog } from './voice-log.js';
 import { loadVoiceSettings } from './voice-settings.js';
@@ -62,6 +64,7 @@ export class CaptureService {
   private interactions = new Map<string, PendingInteraction>();
   private closing = false;
   private closed?: Promise<void>;
+  private screen?: ScreenSession;
   private readonly voice: VoiceSession;
   private readonly voiceLog: VoiceLog;
   constructor(
@@ -135,6 +138,7 @@ export class CaptureService {
           configuration,
           reader,
           voice: this.voice.status(),
+          screen: this.screen?.status() ?? { state: 'stopped' },
         };
       }
       case 'permissions/status':
@@ -212,16 +216,52 @@ export class CaptureService {
       case 'agent/stop':
         this.stopAgent();
         return {};
+      case 'screen/start':
+        return this.startScreen(params);
+      case 'screen/stop': {
+        const screen = this.screen;
+        if (screen) {
+          const voice =
+            this.voice.status().screenSessionId === screen.id ? this.voice.stop() : undefined;
+          await Promise.all([voice, screen.stop()]);
+        }
+        return {};
+      }
+      case 'screen/ask': {
+        const session = this.screen;
+        if (!session || session.id !== params.sessionId) throw new Error('屏幕协作会话已结束。');
+        return session.ask(z.string().trim().min(1).max(32_000).parse(params.text));
+      }
       case 'voice/status':
         return this.voice.status();
-      case 'voice/start':
+      case 'voice/start': {
+        if (params.screenSessionId !== undefined) {
+          const screen = this.screen;
+          if (
+            !screen ||
+            screen.id !== params.screenSessionId ||
+            screen.status().state !== 'sharing'
+          )
+            throw new Error('请先开始屏幕协作。');
+          return this.voice.start({
+            id: screen.id,
+            signal: screen.signal,
+            delegate: (history, signal) => this.answerScreenVoice(screen, history, signal),
+          });
+        }
         if (this.voice.status().state === 'stopped')
           this.selectedSourceId = z.string().uuid().nullish().parse(params.selectedId) ?? undefined;
         return this.voice.start();
+      }
       case 'voice/selectSource':
         this.selectedSourceId = z.string().uuid().nullable().parse(params.selectedId) ?? undefined;
         return {};
       case 'voice/stop':
+        if (
+          params.screenSessionId !== undefined &&
+          params.screenSessionId !== this.voice.status().screenSessionId
+        )
+          return this.voice.status();
         return this.voice.stop();
       case 'chat/ask':
         if (!this.assistant) throw new Error('请先启动 agent 会话。');
@@ -232,6 +272,29 @@ export class CaptureService {
       default:
         throw new Error(`未知方法：${method}`);
     }
+  }
+  private async startScreen(params: Record<string, unknown>) {
+    if (this.screen && this.screen.status().state !== 'stopped')
+      throw new Error('屏幕协作已经开始。');
+    if (!this.platform.openScreen) throw new Error('当前平台不支持屏幕共享。');
+    const options = screenOptions.parse(params);
+    const group = randomUUID();
+    const configuration = loadConfiguration(this.directory) ?? defaultConfiguration();
+    const reader = options.context === 'summary' ? this.readerConfiguration() : undefined;
+    const context = reader
+      ? new SummaryScreenContext(() => this.makeSession(reader, group, false))
+      : directScreenContext;
+    const source = this.platform.openScreen();
+    const session = new ScreenSession(
+      group,
+      options,
+      source,
+      this.makeSession(configuration, group, false),
+      context,
+      this.emit,
+    );
+    this.screen = session;
+    return session.start();
   }
   private voiceBackground(): string {
     let items: KnowledgeItem[] = [];
@@ -303,6 +366,37 @@ export class CaptureService {
       throw error;
     }
   }
+  private async answerScreenVoice(
+    screen: ScreenSession,
+    history: readonly VoiceTranscript[],
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+    const question = history.findLast(({ role }) => role === 'user')?.text.trim();
+    if (!question) return '请再说一遍问题。';
+    const data = { sessionId: screen.id };
+    let pending;
+    try {
+      pending = screen.ask(question, signal);
+    } catch (error) {
+      // Typed and spoken questions share the same turn lock.
+      return messageOf(error);
+    }
+    this.emit('screenVoiceTurn', { ...data, state: 'asking', question });
+    try {
+      const result = await pending;
+      signal.throwIfAborted();
+      this.emit('screenVoiceTurn', { ...data, state: 'answered', ...result });
+      return result.response;
+    } catch (error) {
+      this.emit('screenVoiceTurn', {
+        ...data,
+        state: 'ended',
+        message: signal.aborted ? '语音提问已取消。' : messageOf(error),
+      });
+      throw error;
+    }
+  }
   private ensureVoiceAssistant() {
     if (this.assistant) return this.assistant;
     if (this.agentStartup) return this.agentStartup;
@@ -340,7 +434,8 @@ export class CaptureService {
     return item;
   }
   private async endVoiceForContextChange(message: string) {
-    if (this.voice.status().state === 'stopped') return;
+    const voice = this.voice.status();
+    if (voice.state === 'stopped' || voice.screenSessionId) return;
     await this.voice.stop();
     if (!this.closing) this.emit('status', { message });
   }
@@ -430,7 +525,10 @@ export class CaptureService {
       this.cancelInteractions((value) => value.session === session);
     };
     session.onInteraction = (request, answer) => {
-      if (this.closing || group !== (primary ? this.generation : this.readerGeneration)) {
+      if (
+        this.closing ||
+        ![this.screen?.id, this.generation, this.readerGeneration].includes(group)
+      ) {
         answer({ kind: 'cancelled' });
         return;
       }
@@ -604,6 +702,7 @@ export class CaptureService {
         this.initialized,
         this.platform.close(),
         this.voice.stop(),
+        this.screen?.stop(),
         ...[...this.sessions].map((session) => session.close()),
       ]);
       await this.voiceLog.flush();

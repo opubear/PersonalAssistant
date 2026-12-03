@@ -38,7 +38,7 @@ class DesktopViewModel final : public QObject {
     void summarizeSelected();
     void startAgent(const QJsonObject &draft);
     void stopAgent();
-    void toggleVoice();
+    void toggleVoice(const QString &screenSessionId = {});
     void saveReader(const QJsonObject &draft);
     void requestPermissions(const QString &kind = {});
     void capture();

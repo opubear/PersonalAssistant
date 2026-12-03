@@ -96,7 +96,10 @@ export class GptLive implements VoiceLive {
         type: 'session.start',
         session: {
           model: this.config.model ?? 'gpt-live-1.1',
-          instructions: voiceInstructions(defaultInstructions, background),
+          instructions: voiceInstructions(
+            background?.screen ? '每次通过客户端委派提问，等待结果再播报。' : defaultInstructions,
+            background,
+          ),
           store: false,
           ...(prior.length
             ? {

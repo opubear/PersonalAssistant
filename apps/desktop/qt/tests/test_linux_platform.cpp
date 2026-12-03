@@ -4,6 +4,7 @@
 #include <QDBusMessage>
 #include <QDBusMetaType>
 #include <QDBusObjectPath>
+#include <QDBusUnixFileDescriptor>
 #include <QFile>
 #include <QDir>
 #include <QImage>
@@ -89,6 +90,43 @@ private:
     FakePortal *portal_;
 };
 
+struct TestStream { uint node; QVariantMap properties; };
+using TestStreams = QList<TestStream>;
+Q_DECLARE_METATYPE(TestStream)
+Q_DECLARE_METATYPE(TestStreams)
+QDBusArgument &operator<<(QDBusArgument &arg, const TestStream &stream) {
+    arg.beginStructure(); arg << stream.node << stream.properties; arg.endStructure(); return arg;
+}
+const QDBusArgument &operator>>(const QDBusArgument &arg, TestStream &stream) {
+    arg.beginStructure(); arg >> stream.node >> stream.properties; arg.endStructure(); return arg;
+}
+
+class ScreenCastAdaptor : public QDBusAbstractAdaptor {
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.portal.ScreenCast")
+    FakePortal &portal_;
+  public:
+    explicit ScreenCastAdaptor(FakePortal &portal) : QDBusAbstractAdaptor(&portal), portal_(portal) {}
+  public slots:
+    QDBusObjectPath CreateSession(const QVariantMap &options, const QDBusMessage &msg) {
+        return portal_.reply(msg, options, portal_.identities.contains(msg.service()) ? 0u : 2u,
+                             {{"session_handle", "/org/freedesktop/portal/desktop/session/test/screen"}});
+    }
+    QDBusObjectPath SelectSources(const QDBusObjectPath &, const QVariantMap &options, const QDBusMessage &msg) {
+        portal_.lastOptions = options;
+        return portal_.reply(msg, options, 0, {});
+    }
+    QDBusObjectPath Start(const QDBusObjectPath &, const QString &, const QVariantMap &options, const QDBusMessage &msg) {
+        const TestStreams streams{{27u, {{"pipewire-serial", qulonglong(431)}}}};
+        return portal_.reply(msg, options, 0, {{"streams", QVariant::fromValue(streams)}});
+    }
+    QDBusUnixFileDescriptor OpenPipeWireRemote(const QDBusObjectPath &, const QVariantMap &) {
+        QFile file(portal_.image);
+        if (!file.open(QIODevice::ReadOnly)) return {};
+        return QDBusUnixFileDescriptor(file.handle());
+    }
+};
+
 class ShortcutAdaptor : public QDBusAbstractAdaptor {
     Q_OBJECT
     Q_CLASSINFO("D-Bus Interface", "org.freedesktop.portal.GlobalShortcuts")
@@ -150,19 +188,21 @@ class LinuxPlatformTests : public QObject {
     FakeGnomeCapture gnome_;
     QTemporaryDir directory_;
     QString helper() const { return QCoreApplication::applicationDirPath() + "/qiyi-linux-platform"; }
-    void start(QProcess &process, const QStringList &arguments) {
+    void start(QProcess &process, const QStringList &arguments, const QString &program = {}) {
         auto environment = QProcessEnvironment::systemEnvironment();
         environment.insert("QT_QPA_PLATFORM", "offscreen");
         environment.insert("XDG_SESSION_TYPE", "wayland");
         environment.insert("XDG_DATA_HOME", directory_.filePath("xdg-data"));
         environment.insert("XDG_RUNTIME_DIR", directory_.filePath("runtime"));
         process.setProcessEnvironment(environment);
-        process.start(helper(), arguments);
+        process.start(program.isEmpty() ? helper() : program, arguments);
     }
     QJsonObject readResult(QProcess &process) { return QJsonDocument::fromJson(process.readAllStandardOutput()).object(); }
 private slots:
     void initTestCase() {
         qDBusRegisterMetaType<TestShortcut>(); qDBusRegisterMetaType<TestShortcuts>();
+        qDBusRegisterMetaType<TestStream>(); qDBusRegisterMetaType<TestStreams>();
+        new ScreenCastAdaptor(portal_);
         new RegistryAdaptor(&portal_); new ScreenshotAdaptor(&portal_); new ShortcutAdaptor(&portal_);
         QVERIFY(QDBusConnection::sessionBus().registerService("org.freedesktop.portal.Desktop"));
         QVERIFY(QDBusConnection::sessionBus().registerObject("/org/freedesktop/portal/desktop", &portal_, QDBusConnection::ExportAdaptors));
@@ -183,6 +223,32 @@ private slots:
         gnome_.version = 1; gnome_.captures = 0; gnome_.error.clear();
         QFile::remove(directory_.filePath("runtime/qiyi-window-capture.token"));
         QDir(directory_.filePath("xdg-data")).removeRecursively();
+    }
+    void screenStreamPassesSelectedRemoteAndStopsOnRevocation() {
+        const auto binary = directory_.filePath("qiyi-linux-platform");
+        QVERIFY(QFile::copy(helper(), binary));
+        QFile reader(directory_.filePath("wayland-screen.py"));
+        QVERIFY(reader.open(QIODevice::WriteOnly));
+        reader.write(R"PY(import json, os, sys
+signature = os.read(3, 8).hex()
+for line in sys.stdin:
+    print(json.dumps({"id": json.loads(line)["id"], "signature": signature, "stream": sys.argv[1:]}), flush=True)
+)PY");
+        reader.close();
+        QProcess process;
+        start(process, {"share-screen"}, binary);
+        process.write("{\"id\":\"first\"}\n");
+        QTRY_VERIFY_WITH_TIMEOUT(process.canReadLine(), 5000);
+        auto record = QJsonDocument::fromJson(process.readLine()).object();
+        QCOMPARE(record.value("signature").toString(), "89504e470d0a1a0a");
+        QCOMPARE(record.value("stream").toArray(), QJsonArray({"27", "431"}));
+        QCOMPARE(portal_.lastOptions.value("types").toUInt(), 1u);
+        auto closed = QDBusMessage::createSignal("/org/freedesktop/portal/desktop/session/test/screen",
+                                                "org.freedesktop.portal.Session", "Closed");
+        closed.setArguments({QVariantMap{}});
+        QDBusConnection::sessionBus().send(closed);
+        QTRY_COMPARE_WITH_TIMEOUT(process.state(), QProcess::NotRunning, 5000);
+        QVERIFY(readResult(process).value("error").toString().contains("已结束"));
     }
     void statusDoesNotRequestPermissionOrTakeAScreenshot_data() {
         QTest::addColumn<uint>("version");
@@ -399,6 +465,12 @@ private slots:
         auto environment = QProcessEnvironment::systemEnvironment();
         environment.insert("DISPLAY", displayName); environment.insert("XDG_SESSION_TYPE", "x11");
         environment.insert("QT_QPA_PLATFORM", "xcb"); environment.remove("WAYLAND_DISPLAY");
+        QProcess screen; screen.setProcessEnvironment(environment); screen.start(helper(), {"capture", "--screen"});
+        QVERIFY(screen.waitForFinished(5000));
+        const auto desktop = QImage::fromData(QByteArray::fromBase64(readResult(screen)["png"].toString().toLatin1()));
+        QCOMPARE(desktop.size(), QSize(800, 600));
+        QCOMPARE(desktop.pixelColor(60, 40), QColor(Qt::red));
+        QCOMPARE(desktop.pixelColor(260, 40), QColor(Qt::blue));
         QProcess focus; focus.setProcessEnvironment(environment); focus.start(helper(), {"focus"});
         QVERIFY(focus.waitForFinished(5000));
         QCOMPARE(readResult(focus)["window"].toString(), QString::number(first));

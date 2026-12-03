@@ -1,3 +1,9 @@
+export interface StdioMcpServer {
+  name: string;
+  command: string;
+  args: string[];
+}
+
 export interface AgentImage {
   path: string;
   mimeType: string;
@@ -28,7 +34,7 @@ export interface AgentAnswer {
 
 export interface Conversation {
   onInteractionPending?: (waiting: boolean) => void;
-  start(): Promise<void>;
+  start(mcp?: StdioMcpServer): Promise<void>;
   respond(prompt: AgentPrompt): Promise<string>;
   stop(): void;
   close(): Promise<void>;

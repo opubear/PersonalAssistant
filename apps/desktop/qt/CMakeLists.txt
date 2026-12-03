@@ -6,6 +6,7 @@ set(CMAKE_AUTOMOC ON)
 find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
 
 add_library(qiyi_presentation STATIC
+    src/viewmodels/screen_view_model.cpp src/viewmodels/screen_view_model.h
     src/backend_gateway.h
     src/models/local_resources.cpp src/models/local_resources.h
     src/viewmodels/desktop_view_model.cpp src/viewmodels/desktop_view_model.h
@@ -15,6 +16,7 @@ target_link_libraries(qiyi_presentation PUBLIC Qt6::Core)
 target_include_directories(qiyi_presentation PUBLIC src)
 
 add_library(qiyi_qt_ui STATIC
+    src/screen_panel.cpp src/screen_panel.h
     src/ui_theme.cpp src/ui_theme.h
     src/image_preview.cpp src/image_preview.h
     src/backend_client.cpp src/backend_client.h
@@ -36,6 +38,7 @@ set_target_properties(Qiyi PROPERTIES
     MACOSX_BUNDLE_SHORT_VERSION_STRING "0.3.0")
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    configure_file(platform/linux/wayland-screen.py wayland-screen.py COPYONLY)
     find_package(Qt6 REQUIRED COMPONENTS DBus)
     find_package(X11 REQUIRED COMPONENTS Xcomposite Xext)
     qt_add_executable(qiyi-linux-platform

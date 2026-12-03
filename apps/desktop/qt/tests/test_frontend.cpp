@@ -18,6 +18,8 @@
 #include <QPainter>
 #include <QLineEdit>
 #include <QLabel>
+#include <QListWidget>
+#include <QDoubleSpinBox>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTreeWidget>
@@ -112,6 +114,70 @@ for line in sys.stdin:
         window.close();
     }
 
+#ifdef Q_OS_LINUX
+    void screenSharingChatUsesChangedFramesThroughDesktopBackend() {
+        const auto entry = qEnvironmentVariable("QIYI_DESKTOP_ENTRY");
+        if (entry.isEmpty()) QSKIP("Set desktop integration paths");
+        QTemporaryDir directory;
+        const auto python = QStandardPaths::findExecutable("python3");
+        QImage sample(32, 32, QImage::Format_RGB32);
+        sample.fill(Qt::blue);
+        QVERIFY(sample.save(directory.filePath("test.png")));
+        QFile helper(directory.filePath("platform"));
+        QVERIFY(helper.open(QIODevice::WriteOnly));
+        helper.write("#!" + python.toUtf8() + "\n");
+        helper.write(R"PY(import base64, json, pathlib, sys
+if sys.argv[1:] == ["capture", "--screen"]:
+    pixels = pathlib.Path(__file__).with_name("test.png").read_bytes()
+    print(json.dumps({"png": base64.b64encode(pixels).decode()}))
+else:
+    print(json.dumps({"platform": "Linux", "captureBackend": "x11"}))
+)PY");
+        helper.close();
+        QVERIFY(helper.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+        QFile launcher(directory.filePath("capture-service"));
+        QVERIFY(launcher.open(QIODevice::WriteOnly));
+        launcher.write("#!" + python.toUtf8() + "\nimport os, sys\nos.environ['XDG_SESSION_TYPE'] = 'x11'\nargs = ");
+        const auto serviceJs = QFileInfo(entry).dir().filePath("capture-service.js");
+        launcher.write(QJsonDocument(QJsonArray{QStandardPaths::findExecutable("node"), serviceJs,
+                                                 "--platform-helper", helper.fileName()}).toJson(QJsonDocument::Compact));
+        launcher.write("\nos.execv(args[0], args + sys.argv[1:])\n");
+        launcher.close();
+        QVERIFY(launcher.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+
+        MainWindow window(QStandardPaths::findExecutable("node"), directory.path(), false, nullptr,
+                          {entry, "--capture-backend", launcher.fileName(), "--local-directory", directory.filePath("local")});
+        window.show();
+        window.connectBackend();
+        QTest::mouseClick(window.findChild<QPushButton *>("screenNavigation"), Qt::LeftButton);
+        auto *toggle = window.findChild<QPushButton *>("screenToggle");
+        auto *send = window.findChild<QPushButton *>("screenAsk");
+        auto *frames = window.findChild<QListWidget *>("screenFrames");
+        auto *input = window.findChild<QPlainTextEdit *>("screenInput");
+        QTRY_VERIFY(toggle->isEnabled() && toggle->isVisible());
+        auto *screenVoice = window.findChild<QPushButton *>("screenVoiceButton");
+        QVERIFY(screenVoice && !screenVoice->isEnabled());
+        QCOMPARE(window.findChild<QDoubleSpinBox *>("screenInterval")->value(), 1.0);
+        QCOMPARE(window.findChild<QComboBox *>("screenContext")->currentData().toString(), "summary");
+        QTest::mouseClick(toggle, Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(frames->count(), 1, 8000);
+        QTRY_VERIFY(send->isEnabled());
+        QTRY_VERIFY(screenVoice->isEnabled());
+        input->setPlainText("画面里有什么？");
+        QTest::mouseClick(send, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(input->toPlainText().isEmpty(), 8000);
+        QVERIFY(window.findChild<QTextBrowser *>("screenTranscript")->toPlainText().contains("Codex Luna"));
+        sample.fill(Qt::red);
+        QVERIFY(sample.save(directory.filePath("test.png")));
+        QTRY_COMPARE_WITH_TIMEOUT(frames->count(), 2, 5000);
+        QTest::mouseClick(toggle, Qt::LeftButton);
+        QTRY_COMPARE(frames->count(), 0);
+        QVERIFY(!screenVoice->isEnabled());
+        QVERIFY(!send->isEnabled());
+        QCOMPARE(window.findChild<QTreeWidget *>("libraryList")->topLevelItemCount(), 0);
+        window.close();
+    }
+#endif
     void voiceIndicatorFollowsTheCloudConnection() {
         QTemporaryDir directory;
         bool startReplied = false;

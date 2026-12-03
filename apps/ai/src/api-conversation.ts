@@ -4,8 +4,16 @@ import {
   providerModel,
   type ApiProvider,
   type ChatMessage,
+  type ChatContentPart,
 } from './chat-completions.js';
-import { type AgentImage, type AgentPrompt, type ManagedConversation } from './conversation.js';
+import {
+  type AgentImage,
+  type AgentPrompt,
+  type ManagedConversation,
+  type StdioMcpServer,
+} from './conversation.js';
+
+import { SessionMcpClient } from './session-mcp.js';
 
 const historyBudget = 128 * 1024;
 
@@ -16,6 +24,7 @@ export class ApiConversation implements ManagedConversation {
   onProgress?: (text: string) => void;
   private readonly lifetime = new AbortController();
   private client?: ChatCompletions;
+  private mcp?: SessionMcpClient;
   private turn?: Promise<string>;
   private history: { question: string; answer: string; size: number }[] = [];
   private historySize = 0;
@@ -36,13 +45,17 @@ export class ApiConversation implements ManagedConversation {
       ['deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'].includes(selected);
   }
 
-  async start() {
+  async start(mcp?: StdioMcpServer) {
     this.lifetime.signal.throwIfAborted();
     if (this.client) throw new Error('此 Agent 会话已经启动。');
     this.client = new ChatCompletions(
       providerModel(this.provider, this.model, this.env),
       this.fetcher,
     );
+    if (mcp && this.supportsImages) {
+      this.mcp = new SessionMcpClient();
+      await this.mcp.start(mcp, this.lifetime.signal);
+    }
   }
 
   async respond(prompt: AgentPrompt) {
@@ -82,7 +95,7 @@ export class ApiConversation implements ManagedConversation {
       ? await this.attachImages(client, messages, json, prompt.text, images, signal)
       : 0;
     if (!images.length) messages.push({ role: 'user', content: prompt.text });
-    const result = await client.complete(messages, json, signal);
+    const result = await client.complete(messages, json, signal, json ? undefined : this.mcp);
     const answer = omitted
       ? `${result}\n\n本轮有 ${omitted} 张图片因模型请求体积限制仅使用概述。`
       : result;
@@ -103,7 +116,7 @@ export class ApiConversation implements ManagedConversation {
     signal: AbortSignal,
   ) {
     const prompt = { type: 'text' as const, text };
-    const content: Exclude<ChatMessage['content'], string> = [prompt];
+    const content: ChatContentPart[] = [prompt];
     messages.push({ role: 'user', content });
     // Keep attachment numbering stable by sending a prefix. Reserve space for
     // the note that tells the model which indexed originals were omitted.
@@ -158,7 +171,7 @@ export class ApiConversation implements ManagedConversation {
     if (this.closing) return this.closing;
     this.stop();
     this.closing = (async () => {
-      await this.turn?.catch(() => {});
+      await Promise.allSettled([this.turn, this.mcp?.close()]);
       this.onClosed?.();
     })();
     return this.closing;

@@ -86,6 +86,7 @@ test('Realtime negotiates audio, seeds context and stops unplayed audio on inter
       type: 'audio/pcm',
       rate: 24_000,
     });
+    assert.equal(configuration?.session.tool_choice, undefined);
     assert.equal(configuration?.session.audio.input.turn_detection.interrupt_response, true);
     assert.deepEqual(user?.item.content, [{ type: 'input_text', text: '旧问题' }]);
     assert.deepEqual(assistant?.item.content, [{ type: 'output_text', text: '旧答复' }]);
@@ -155,17 +156,24 @@ test('Realtime returns correlated Agent results and cancels stale work on new sp
       },
     });
   try {
-    await open(socket, live, {
-      audio() {},
-      async delegate(history, signal) {
-        queries.push(history[0]!.text);
-        signals.push(signal);
-        return pending.shift()!;
+    await open(
+      socket,
+      live,
+      {
+        audio() {},
+        async delegate(history, signal) {
+          queries.push(history[0]!.text);
+          signals.push(signal);
+          return pending.shift()!;
+        },
+        disconnected: assert.fail,
       },
-      disconnected: assert.fail,
-    });
-    toolResponse('call_1', '我的资料里有哪些笔记？');
-    assert.deepEqual(queries, ['我的资料里有哪些笔记？']);
+      { screen: true },
+    );
+    assert.equal(socket.sent[0]!.session.tool_choice, 'required');
+    assert.match(socket.sent[0]!.session.instructions, /屏幕协作/);
+    toolResponse('call_1', '屏幕上有哪些笔记？');
+    assert.deepEqual(queries, ['屏幕上有哪些笔记？']);
     assert.equal(
       socket.sent.some((event) => event.type === 'response.create'),
       false,
@@ -176,6 +184,7 @@ test('Realtime returns correlated Agent results and cancels stale work on new sp
     assert.equal(toolOutput?.item.call_id, 'call_1');
     assert.deepEqual(JSON.parse(toolOutput?.item.output), { answer: '有会议笔记' });
     assert.equal(followup?.type, 'response.create');
+    assert.equal(followup?.response.tool_choice, 'none');
 
     socket.receive('response.created', { response: { id: 'resp_call_2' } });
     toolResponse('call_2', '查另一个文件');

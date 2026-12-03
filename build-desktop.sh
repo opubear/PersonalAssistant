@@ -41,8 +41,10 @@ CONF
     cp "$qiyi_capture_package/Resources/Info.plist" "$helper_dir/Contents/Info.plist"
     cp "$qiyi_root/dist/desktop/main.js" "$resource_dir/desktop/main.js"
     cp "$qiyi_root/dist/desktop/capture-service.js" "$resource_dir/desktop/capture-service.js"
+    cp "$qiyi_root/dist/desktop/screen-frame-mcp.mjs" "$qiyi_root/dist/desktop/pi-screen-mcp.mjs" "$resource_dir/desktop/"
     node "$qiyi_root/scripts/write-capture-launcher.mjs" --output "$resource_dir/desktop/capture-service" \
         --entry "$resource_dir/desktop/capture-service.js" --native-backend "$helper_dir/Contents/MacOS/qiyi-capture-service"
+    /usr/bin/ditto "$qiyi_root/node_modules/pngjs" "$resource_dir/desktop/node_modules/pngjs"
     /usr/bin/ditto "$qiyi_root/node_modules/zod" "$resource_dir/desktop/node_modules/zod"
     mkdir -p "$resource_dir/desktop/node_modules/@echogarden"
     /usr/bin/ditto "$qiyi_root/node_modules/@echogarden/fvad-wasm" "$resource_dir/desktop/node_modules/@echogarden/fvad-wasm"

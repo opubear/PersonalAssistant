@@ -58,7 +58,7 @@ Wayland 首次截图或注册快捷键时，会在用户 XDG 应用目录创建 
 
 macOS 按 Control + Option + S、X11 按 Ctrl + Alt + S 捕获触发时的聚焦窗口。Wayland 在接口支持时也直接截取活动窗口，快捷键以系统确认的绑定为准；接口不支持时保留系统选择器，并在设置中说明原因。直接截图时也可以点击界面的三秒延迟截图按钮，再切换到目标窗口。无聚焦窗口、缺少权限或系统保护内容时报告错误，不会退回截取整个屏幕。
 
-截图保存为 `data/capture/<时间>_<应用>_<ID>.png`，归档副本位于 `library/content/`。临时读图 Agent 的原始文字输出直接写入 `data/capture/library/summaries/<资料 UUID>.md`，之后提交 `library/index.json` 索引并发送 `libraryChanged` 通知界面刷新。原有 `*.agent.json` 截图处理回执继续保留；持久问答记录位于 `library/conversations/`。仅在用户操作时采集，不定时截图、不自动清理历史。
+截图保存为 `data/capture/<时间>_<应用>_<ID>.png`，归档副本位于 `library/content/`。临时读图 Agent 的原始文字输出直接写入 `data/capture/library/summaries/<资料 UUID>.md`，之后提交 `library/index.json` 索引并发送 `libraryChanged` 通知界面刷新。原有 `*.agent.json` 截图处理回执继续保留；持久问答记录位于 `library/conversations/`。这里的手动截图由用户触发。侧栏的「屏幕协作」拥有独立的定时采样会话。
 
 macOS 第一次截图需要为栖忆或栖忆截图服务授予辅助功能与屏幕录制权限。服务标识更新后，可能需要重新授权。界面提供权限入口和状态刷新；Linux 按对应会话的权限模式显示状态。
 
@@ -110,3 +110,10 @@ Agent 的权限请求显示为独立对话框，必须由用户明确提交。�
 接口依据：[Screenshot portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Screenshot.html)、[GlobalShortcuts portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html)、[portal 请求生命周期](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html)。
 
 单独调试服务时，执行构建产物 `qiyi-capture-service --directory <绝对资料目录> --no-hotkey`。stdin/stdout 为 JSONL，stderr 为诊断；关闭 stdin 会停止服务和 Agent。macOS 辅助 CLI `qiyi-capture-cli status` 只查询权限，`capture --output <目录>` 单次截图。
+
+## 屏幕协作的扩展接口
+
+`screen/start` 创建独立的问答模型会话和采样任务，`screen/ask` 按会话 ID 提问，`screen/stop` 取消采样和正在进行的模型请求。Qt 接收 `screenFrame` 事件的小图和编号。原图在服务内按最近四张变化画面滚动保留。每次提问固定一份快照，可在采样继续滚动时稳定读取原图。
+
+- 在 `apps/capture/src/screen-comparison.ts` 实现 `FrameComparison` 并加入 `frameComparisons`，即可通过 `screen/start.comparison` 选择新算法。比较器可读取相邻采样的原始 PNG、尺寸和归一化像素。桌面的选项在 `screen_panel.cpp`。
+- 在 `apps/capture/src/screen-conversation.ts` 实现 `ScreenContextStrategy.prepare`，把本轮画面转换为文字和图片附件。由 `ScreenConversationHarness` 交给同一个问答会话。策略可实现 `observe`，在采集到变化画面时提前准备上下文。默认策略会后台生成概述，提问时复用已完成和正在处理的结果。主对话通过标准 stdio MCP 发现并调用 `read_screen_frame({"id":2})`，返回 MCP 的 PNG 图片内容块。Codex 与 dsh 使用会话级服务器配置，Pi 通过会话扩展注册，Chat Completions 适配器将模型的函数调用转发给 MCP 客户端。本机临时目录只在本轮主对话执行期间公开固定的画面编号。

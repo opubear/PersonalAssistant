@@ -33,12 +33,15 @@ public:
     static uint property(const QString &interface, const QString &name);
     static QJsonObject captureStatus();
     void capture();
+    void shareScreen();
     void watchShortcut();
 private slots:
     void activated(const QDBusObjectPath &session, const QString &shortcut, qulonglong timestamp, const QVariantMap &options);
     void sessionClosed();
+    void screenClosed(const QVariantMap &details);
 private:
     void bindShortcut();
+    void openScreenStream(const QVariantMap &result);
     void watchPortalService();
     bool registerApplication();
     void fail(const QString &message);

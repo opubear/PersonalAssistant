@@ -1,4 +1,5 @@
 #include "main_window.h"
+#include "screen_panel.h"
 #include "memory_panel.h"
 #include "image_preview.h"
 #include "ui_theme.h"
@@ -90,7 +91,7 @@ class LibraryItemDelegate final : public QStyledItemDelegate {
 MainWindow::MainWindow(QString backend, QString directory, bool hotkey, QWidget *parent, QStringList backendArguments)
     : QMainWindow(parent), client_(this),
       viewModel_(client_, std::move(backend), std::move(directory), hotkey, std::move(backendArguments), this),
-      memoryViewModel_(client_, this) {
+      memoryViewModel_(client_, this), screenModel_(client_, this) {
     setWindowTitle("栖忆 · 个人记忆工作台");
     resize(1360, 880);
     setMinimumSize(980, 700);
@@ -153,6 +154,13 @@ void MainWindow::buildStatusTray() {
     auto *open = menu->addAction("打开主窗口");
     open->setObjectName("backgroundOpenWindow");
     connect(open, &QAction::triggered, this, &MainWindow::showMainWindow);
+    auto *endSharing = menu->addAction("结束屏幕共享");
+    endSharing->setVisible(false);
+    connect(endSharing, &QAction::triggered, &screenModel_, &ScreenViewModel::stop);
+    connect(&screenModel_, &ScreenViewModel::changed, this, [this, endSharing] {
+        endSharing->setVisible(screenModel_.state() == "sharing" || screenModel_.state() == "starting");
+        updateBackgroundStatus();
+    });
     backgroundQuit_ = menu->addAction("退出栖忆（停止后台服务）");
     backgroundQuit_->setObjectName("backgroundQuit");
     connect(backgroundQuit_, &QAction::triggered, this, [this] { close(); });
@@ -168,7 +176,7 @@ void MainWindow::buildStatusTray() {
 
 void MainWindow::updateBackgroundStatus() {
     backgroundStatus_->setText(viewModel_.state().closing ? "后台：正在停止…" : "后台：" + connection_->text());
-    backgroundAgent_->setText(agentStatus_->text());
+    backgroundAgent_->setText(agentStatus_->text() + (screenModel_.state() == "sharing" ? " · 屏幕共享中" : ""));
     backgroundQuit_->setEnabled(!viewModel_.state().closing);
     statusTray_->setToolTip("栖忆个人助手\n" + backgroundStatus_->text() + "\n" + backgroundAgent_->text());
 }
@@ -223,6 +231,7 @@ void MainWindow::buildInterface() {
     auto *libraryNav = nav("▤   资料工作台", "libraryNavigation");
     libraryNav->setChecked(true);
     auto *chatNav = nav("◌   资料问答", "chatNavigation");
+    auto *screenNav = nav("▣   屏幕协作", "screenNavigation");
     memoryNavigation_ = nav("◇   个人记忆", "memoryNavigation");
     memoryNavigation_->setEnabled(false);
     rail->addStretch();
@@ -275,6 +284,12 @@ void MainWindow::buildInterface() {
     workspaceTabs_->addTab(splitter, "资料与对话");
     memories_ = new MemoryPanel(&memoryViewModel_);
     workspaceTabs_->addTab(memories_, "个人记忆");
+    auto *screenPanel = new ScreenPanel(screenModel_, viewModel_);
+    workspaceTabs_->addTab(screenPanel, "屏幕协作");
+    connect(screenNav, &QPushButton::clicked, this, [this, screenPanel] { workspaceTabs_->setCurrentWidget(screenPanel); });
+    connect(&screenModel_, &ScreenViewModel::changed, this, [this, screenNav] {
+        screenNav->setText(screenModel_.state() == "sharing" ? "●   屏幕共享中" : "▣   屏幕协作");
+    });
     connect(memories_, &MemoryPanel::message, this, &MainWindow::showFailure);
     connect(libraryNav, &QPushButton::clicked, this, [this] {
         workspaceTabs_->setCurrentIndex(0);
@@ -548,7 +563,7 @@ QWidget *MainWindow::makeConversation() {
     voice_->setObjectName("voiceButton");
     voice_->setVisible(false);
     voice_->setToolTip("检测到人声后连接 OpenAI，并发送个人记忆与近期资料的文字节选。可说“看这张图”或“看看当前窗口”。");
-    connect(voice_, &QPushButton::clicked, &viewModel_, &DesktopViewModel::toggleVoice);
+    connect(voice_, &QPushButton::clicked, this, [this] { viewModel_.toggleVoice(); });
     voiceConnection_ = new QLabel("Disconnect");
     voiceConnection_->setObjectName("voiceConnectionStatus");
     voiceConnection_->setToolTip("云端语音连接状态");
@@ -755,6 +770,7 @@ void MainWindow::renderState() {
     stop_->setVisible(state.agent != "stopped");
     const auto voiceState = state.voice.value("state").toString("stopped");
     const bool voiceActive = voiceState != "stopped";
+    const bool screenVoice = state.voice.contains("screenSessionId");
     const QString voiceProvider = state.voice.value("strategy").toString() == "realtime" ? "OpenAI Realtime" : "GPT-Live";
     const bool voiceSupported = state.voice.value("supported").toBool();
     voice_->setVisible(voiceSupported);
@@ -776,14 +792,16 @@ void MainWindow::renderState() {
     }
     voiceConnection_->setText(cloudState == "active" ? "Active" : cloudState == "standby" ? "Standby" : "Disconnect");
     QiyiUi::setStatusTone(voiceConnection_, cloudState == "active" ? "success" : cloudState == "standby" ? "warning" : "neutral");
-    voice_->setEnabled(state.ready && !state.closing && !state.asking && voiceState != "stopping");
-    voice_->setText(voiceState == "stopping" ? "正在停止语音…"
+    voice_->setEnabled(state.ready && !state.closing && !state.asking && !screenVoice && voiceState != "stopping");
+    voice_->setText(screenVoice ? "屏幕协作正在使用语音"
+                    : voiceState == "stopping" ? "正在停止语音…"
                     : voiceState == "starting" ? "取消启动"
                     : voiceState == "connecting" ? "取消语音连接"
                     : voiceActive ? "停止语音" : "语音对话");
-    ask_->setEnabled(state.ready && state.agent == "ready" && !state.asking && !voiceActive);
+    ask_->setEnabled(state.ready && state.agent == "ready" && !state.asking && (!voiceActive || screenVoice));
     ask_->setText(state.asking ? "正在回复…" : "发送提问");
-    composerHint_->setText(voiceState == "waiting" ? "等待说话 · 麦克风仅在本机检测人声"
+    composerHint_->setText(screenVoice ? "语音问题将显示在屏幕协作对话中"
+                           : voiceState == "waiting" ? "等待说话 · 麦克风仅在本机检测人声"
                            : voiceState == "starting" ? "正在启动本地人声检测…"
                            : voiceState == "listening" ? voiceProvider + " · " + voiceHint
                            : voiceState == "connecting" ? "正在连接 " + voiceProvider + "…"

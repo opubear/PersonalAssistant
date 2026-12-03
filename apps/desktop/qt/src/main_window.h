@@ -2,6 +2,7 @@
 #include "backend_client.h"
 #include "viewmodels/desktop_view_model.h"
 #include "viewmodels/memory_view_model.h"
+#include "viewmodels/screen_view_model.h"
 #include <QMainWindow>
 #include <QPointer>
 
@@ -63,6 +64,7 @@ class MainWindow final : public QMainWindow {
     BackendClient client_;
     DesktopViewModel viewModel_;
     MemoryViewModel memoryViewModel_;
+    ScreenViewModel screenModel_;
     QString presentedReaderProblem_;
     QTabWidget *workspaceTabs_ = nullptr;
     QWidget *settingsPanel_ = nullptr, *libraryPanel_ = nullptr;

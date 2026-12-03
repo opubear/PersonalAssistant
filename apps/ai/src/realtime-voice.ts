@@ -40,19 +40,17 @@ const questionSchema = z.strictObject({ question: z.string().trim().min(1).max(4
 const toolName = 'ask_qiyi';
 const instructions =
   '需要个人资料、截图、核实或详细推理时调用 ask_qiyi，传达用户当次请求，再根据工具结果给出简短语音答复。';
-const tools = [
-  {
-    type: 'function',
-    name: toolName,
-    description: '通过用户选定的问答 Agent 查阅资料或回答需要核实的问题。',
-    parameters: {
-      type: 'object',
-      properties: { question: { type: 'string', description: '包含必要上下文的用户问题。' } },
-      required: ['question'],
-      additionalProperties: false,
-    },
+const askQiyiTool = {
+  type: 'function',
+  name: toolName,
+  description: '通过用户选定的问答 Agent 查阅资料或回答需要核实的问题。',
+  parameters: {
+    type: 'object',
+    properties: { question: { type: 'string', description: '包含必要上下文的用户问题。' } },
+    required: ['question'],
+    additionalProperties: false,
   },
-];
+};
 
 type ToolCall = z.infer<typeof toolSchema>;
 interface ToolBatch {
@@ -73,6 +71,7 @@ export class RealtimeVoice implements VoiceLive {
   private timer?: NodeJS.Timeout;
   private ready?: PromiseWithResolvers<void>;
   private configured = false;
+  private screen = false;
   private activeResponses = new Set<string>();
   private interruptedResponses = new Set<string>();
   private handledCalls = new Set<string>();
@@ -130,6 +129,7 @@ export class RealtimeVoice implements VoiceLive {
 
   private configure(background?: VoiceBackground) {
     this.configured = true;
+    this.screen = background?.screen === true;
     const format = { type: 'audio/pcm', rate: this.sampleRate };
     this.send({
       type: 'session.update',
@@ -151,7 +151,12 @@ export class RealtimeVoice implements VoiceLive {
           },
           output: { format, voice: this.config.voice ?? 'marin' },
         },
-        tools,
+        tools: [
+          this.screen
+            ? { ...askQiyiTool, description: '把用户当次问题交给正在共享的屏幕问答会话。' }
+            : askQiyiTool,
+        ],
+        ...(this.screen ? { tool_choice: 'required' } : {}),
       },
     });
   }
@@ -328,7 +333,11 @@ export class RealtimeVoice implements VoiceLive {
     for (const [index, call] of calls.entries()) this.toolOutput(call.call_id, results[index]!);
     if (this.phase === 'ready') {
       this.followupEventId = randomUUID();
-      this.send({ type: 'response.create', event_id: this.followupEventId });
+      this.send({
+        type: 'response.create',
+        event_id: this.followupEventId,
+        ...(this.screen ? { response: { tool_choice: 'none' } } : {}),
+      });
       this.updateBusy();
     }
   }

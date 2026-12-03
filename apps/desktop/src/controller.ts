@@ -80,7 +80,7 @@ export class DesktopController {
         await this.refreshContext();
         return this.capture.request(method, params);
       default: {
-        const allowed = ['permissions/status', 'permissions/request', 'capture', 'library/list', 'library/content', 'library/addText', 'library/addImage', 'library/summarize', 'reader/configure', 'agent/stop', 'interaction/respond', 'voice/status', 'voice/start', 'voice/selectSource', 'voice/stop'];
+        const allowed = ['permissions/status', 'permissions/request', 'capture', 'library/list', 'library/content', 'library/addText', 'library/addImage', 'library/summarize', 'reader/configure', 'agent/stop', 'interaction/respond', 'voice/status', 'voice/start', 'voice/selectSource', 'voice/stop', 'screen/start', 'screen/stop', 'screen/ask'];
         if (!allowed.includes(method)) throw new AppError('METHOD_NOT_FOUND', '未知桌面接口');
         return this.capture.request(method, params);
       }

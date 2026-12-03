@@ -54,6 +54,7 @@ interface LiveConnection {
 }
 
 interface VoiceRun {
+  screen?: ScreenVoiceTarget;
   instructions?: string;
   diagnostic?: VoiceDiagnostic;
   connections: number;
@@ -71,6 +72,12 @@ interface VoiceRun {
   stream?: AudioStream;
   cloud?: LiveConnection;
   stop?: Promise<void>;
+}
+
+interface ScreenVoiceTarget {
+  id: string;
+  signal: AbortSignal;
+  delegate: NonNullable<VoiceLiveEvents['delegate']>;
 }
 
 type VoiceState = 'stopped' | 'starting' | 'waiting' | 'connecting' | 'listening' | 'stopping';
@@ -107,10 +114,12 @@ export class VoiceSession {
       ...(replyAudio ? { replyAudio } : {}),
       ...(cloud?.connected && cloud.outputSilenced ? { outputSilenced: true } : {}),
       ...(this.run ? { strategy: this.run.strategy } : {}),
+      ...(this.run?.screen ? { screenSessionId: this.run.screen.id } : {}),
     };
   }
 
-  async start() {
+  async start(screen?: ScreenVoiceTarget) {
+    screen?.signal.throwIfAborted();
     if (!this.audio.supported) throw new Error('当前平台未提供语音采集。');
     if (this.run) throw new Error('已有语音会话正在运行或停止。');
     const { strategy, activeIdleSeconds, responseWaitSeconds, minInputDbfs, instructions } =
@@ -121,6 +130,7 @@ export class VoiceSession {
     const diagnostic = this.options.diagnostic;
     const runId = randomUUID();
     const run: VoiceRun = {
+      screen,
       instructions,
       diagnostic: diagnostic
         ? (event, fields) => diagnostic(event, { ...fields, runId })
@@ -138,6 +148,7 @@ export class VoiceSession {
     };
     const { signal } = run.lifetime;
     this.run = run;
+    screen?.signal.addEventListener('abort', () => void this.end(run), { once: true, signal });
     run.diagnostic?.('voice.start', {
       strategy,
       rate,
@@ -214,7 +225,7 @@ export class VoiceSession {
       const prior = run.history.map((item) => ({ ...item }));
       const background = {
         instructions: run.instructions,
-        facts: this.options.backgroundFacts?.(),
+        ...(run.screen ? { screen: true } : { facts: this.options.backgroundFacts?.() }),
       };
       void live.start(this.liveEvents(run, cloud, prior), prior, background).then(
         () => {
@@ -313,7 +324,9 @@ export class VoiceSession {
         cloud.delegates++;
         run.diagnostic?.('cloud.delegation_started', { connection: cloud.index });
         try {
-          const answer = await this.delegate([...prior, ...history], signal);
+          const answer = run.screen
+            ? await run.screen.delegate(history, signal)
+            : await this.delegate([...prior, ...history], signal);
           run.diagnostic?.('cloud.delegation_completed', { connection: cloud.index });
           return answer;
         } catch (error) {

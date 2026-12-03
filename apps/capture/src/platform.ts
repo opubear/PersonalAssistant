@@ -1,5 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { join } from 'node:path';
+import type { ScreenSource } from './screen-session.js';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicWrite, messageOf } from './files.js';
@@ -36,6 +37,7 @@ export interface CapturePlatform {
   status(): Promise<PlatformStatus>;
   requestPermission(kind: 'accessibility' | 'screenCapture'): Promise<PlatformStatus>;
   capture(signal?: AbortSignal): Promise<ScreenshotReceipt>;
+  openScreen?(): ScreenSource;
   close(): Promise<void>;
 }
 const unavailable = (platform: string): PlatformStatus => ({
@@ -127,6 +129,32 @@ export class LinuxPlatform implements CapturePlatform {
   }
   capture(signal?: AbortSignal): Promise<ScreenshotReceipt> {
     return this.captureWindow(undefined, signal);
+  }
+  openScreen(): ScreenSource {
+    const wayland =
+      process.env.XDG_SESSION_TYPE === 'wayland' ||
+      (process.env.XDG_SESSION_TYPE !== 'x11' && !!process.env.WAYLAND_DISPLAY);
+    if (!wayland)
+      return {
+        capture: async (signal) => screenBytes(await this.run(['capture', '--screen'], signal)),
+        close: async () => {},
+      };
+    let stream: JsonlProcess | undefined;
+    return {
+      capture: async (signal) => {
+        signal.throwIfAborted();
+        if (!stream) {
+          stream = new JsonlProcess(this.helper, ['share-screen'], this.directory);
+          stream.onEvent = (record) => {
+            if (record.error) stream?.fail(new Error(String(record.error)));
+          };
+        }
+        return screenBytes(await stream.rpc('frame', {}, 125_000));
+      },
+      close: async () => {
+        await stream?.close();
+      },
+    };
   }
   private x11Window(value: JsonRecord): X11Window {
     if (typeof value.window !== 'string' || !/^\d+$/.test(value.window))
@@ -285,6 +313,15 @@ export class MacOSPlatform implements CapturePlatform {
   async requestPermission(kind: 'accessibility' | 'screenCapture') {
     return (await this.connection!.rpc('permissions/request', { kind })) as PlatformStatus;
   }
+  openScreen(): ScreenSource {
+    return {
+      capture: async (signal) => {
+        signal.throwIfAborted();
+        return screenBytes(await this.connection!.rpc('screen/frame'));
+      },
+      close: async () => {},
+    };
+  }
   async capture() {
     const result = await this.connection!.rpc('capture', {}, 125_000);
     fileURLToPath(result.fileURL);
@@ -293,4 +330,10 @@ export class MacOSPlatform implements CapturePlatform {
   async close() {
     await this.connection?.close();
   }
+}
+
+function screenBytes(record: JsonRecord) {
+  if (typeof record.png !== 'string' || record.png.length > Math.ceil(maximumImageBytes / 3) * 4)
+    throw new Error('屏幕截图为空或超过 20 MB。');
+  return Buffer.from(record.png, 'base64');
 }

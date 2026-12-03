@@ -55,6 +55,7 @@ final class NativeService {
                     }
                     try platform.requestPermission(permission)
                     result = status()
+                case "screen/frame": result = ["png": try await captureMainDisplay().base64EncodedString()]
                 case "capture":
                     guard let capture = try platform.beginCapture() else { throw CapturePlatformError("正在截图，请稍后重试。") }
                     result = try json(await capture.value)

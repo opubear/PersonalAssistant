@@ -8,6 +8,10 @@
 #include <QDBusReply>
 #include <QDBusServiceWatcher>
 #include <QDBusVariant>
+#include <QDBusUnixFileDescriptor>
+#include <QProcess>
+#include <fcntl.h>
+#include <unistd.h>
 #include <QFile>
 #include <QDir>
 #include <QJsonObject>
@@ -21,6 +25,7 @@ namespace {
 const QString service = "org.freedesktop.portal.Desktop";
 const QString desktop = "/org/freedesktop/portal/desktop";
 const QString screenshot = "org.freedesktop.portal.Screenshot";
+const QString screencast = "org.freedesktop.portal.ScreenCast";
 const QString shortcuts = "org.freedesktop.portal.GlobalShortcuts";
 const QString request = "org.freedesktop.portal.Request";
 const QString applicationID = "local.qiyi.Assistant";
@@ -148,6 +153,63 @@ void PortalDesktop::capture() {
             emit_({{"png", QString::fromLatin1(png.toBase64())}});
             QCoreApplication::quit();
         }, this);
+}
+
+void PortalDesktop::shareScreen() {
+    watchPortalService();
+    if (!registerApplication()) return;
+    new PortalRequest(screencast, "CreateSession", {}, {{"session_handle_token", token()}},
+        [this](const QVariantMap &result, const QString &error) {
+            if (!error.isEmpty()) { fail(error); return; }
+            session_ = result.value("session_handle").toString();
+            if (!session_.startsWith(desktop + "/session/")) { fail("系统没有返回有效的屏幕共享会话。"); return; }
+            bus_.connect(service, session_, "org.freedesktop.portal.Session", "Closed", this, SLOT(screenClosed(QVariantMap)));
+            const auto session = QVariant::fromValue(QDBusObjectPath(session_));
+            new PortalRequest(screencast, "SelectSources", {session}, {{"types", 1u}, {"multiple", false}},
+                [this, session](const QVariantMap &, const QString &error) {
+                    if (!error.isEmpty()) { fail(error); return; }
+                    new PortalRequest(screencast, "Start", {session, QString()}, {},
+                        [this](const QVariantMap &result, const QString &error) {
+                            if (!error.isEmpty()) fail(error);
+                            else openScreenStream(result);
+                        }, this);
+                }, this);
+        }, this);
+}
+
+void PortalDesktop::screenClosed(const QVariantMap &) { fail("系统已结束屏幕共享。"); }
+
+void PortalDesktop::openScreenStream(const QVariantMap &result) {
+    const auto streams = result.value("streams").value<QDBusArgument>();
+    uint node = 0;
+    QVariantMap properties;
+    streams.beginArray();
+    if (!streams.atEnd()) {
+        streams.beginStructure(); streams >> node >> properties; streams.endStructure();
+    }
+    streams.endArray();
+    if (!node) { fail("系统没有返回所选显示器。"); return; }
+
+    auto message = QDBusMessage::createMethodCall(service, desktop, screencast, "OpenPipeWireRemote");
+    message.setArguments({QVariant::fromValue(QDBusObjectPath(session_)), QVariantMap{}});
+    QDBusReply<QDBusUnixFileDescriptor> remote = bus_.call(message, QDBus::Block, 5000);
+    if (!remote.isValid() || !remote.value().isValid()) { fail("无法连接 PipeWire：" + remote.error().message()); return; }
+
+    // Keep the portal owner's bus connection alive. The child receives only the
+    // selected PipeWire remote and serves frame requests on the original pipes.
+    auto *reader = new QProcess(this);
+    reader->setProcessChannelMode(QProcess::ForwardedChannels);
+    reader->setInputChannelMode(QProcess::ForwardedInputChannel);
+    reader->setChildProcessModifier([remoteFd = remote.value()] {
+        if (dup2(remoteFd.fileDescriptor(), 3) < 0 || fcntl(3, F_SETFD, 0) < 0) _exit(126);
+    });
+    connect(reader, &QProcess::errorOccurred, this, [this, reader](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) fail("无法启动屏幕流读取程序：" + reader->errorString());
+    });
+    connect(reader, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+            [](int code, QProcess::ExitStatus) { QCoreApplication::exit(code); });
+    reader->start("/usr/bin/python3", {QCoreApplication::applicationDirPath() + "/wayland-screen.py",
+                                       QString::number(node), properties.value("pipewire-serial").toString()});
 }
 
 void PortalDesktop::watchShortcut() {

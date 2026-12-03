@@ -15,7 +15,8 @@ export class JsonlProcess {
     string,
     { resolve: (value: JsonRecord) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }
   >();
-  private buffer = Buffer.alloc(0);
+  private fragments: Buffer[] = [];
+  private lineBytes = 0;
   private diagnostics = '';
   private failure?: Error;
   private termination?: Promise<void>;
@@ -65,7 +66,7 @@ export class JsonlProcess {
     this.child.once('close', (code) => {
       this.fail(
         new Error(
-          `子进程已退出（${code}）。${this.buffer.length ? '输出不完整。' : ''}\n${this.diagnostics}`,
+          `子进程已退出（${code}）。${this.lineBytes ? '输出不完整。' : ''}\n${this.diagnostics}`,
         ),
       );
     });
@@ -154,18 +155,26 @@ export class JsonlProcess {
     await this.ended;
   }
   private consume(chunk: Buffer) {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
-    let newline: number;
-    while ((newline = this.buffer.indexOf(10)) >= 0) {
-      const line = this.buffer.subarray(0, newline);
-      this.buffer = this.buffer.subarray(newline + 1);
-      if (!line.toString('utf8').trim()) continue;
-      if (line.length > 32 * 1024 * 1024) {
+    // Screen frames can span hundreds of pipe reads. Assemble each JSON line
+    // once instead of repeatedly copying and rescanning a growing PNG payload.
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf(10, start);
+      const part = chunk.subarray(start, newline < 0 ? chunk.length : newline);
+      this.lineBytes += part.length;
+      if (this.lineBytes > 32 * 1024 * 1024) {
         this.fail(new Error('子进程单条输出超过 32 MB。'));
         return;
       }
+      if (part.length) this.fragments.push(part);
+      if (newline < 0) return;
+      const line = Buffer.concat(this.fragments, this.lineBytes).toString('utf8');
+      this.fragments = [];
+      this.lineBytes = 0;
+      start = newline + 1;
+      if (!line.trim()) continue;
       try {
-        const record = JSON.parse(line.toString('utf8'));
+        const record = JSON.parse(line);
         if (!record || typeof record !== 'object' || Array.isArray(record))
           throw new Error('子进程输出了非 JSON 对象。');
         this.receive(record);
@@ -174,7 +183,6 @@ export class JsonlProcess {
         return;
       }
     }
-    if (this.buffer.length > 32 * 1024 * 1024) this.fail(new Error('子进程单条输出超过 32 MB。'));
   }
   private receive(record: JsonRecord) {
     const reply =

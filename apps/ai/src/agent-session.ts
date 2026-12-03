@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 import { type AgentConfiguration } from './configuration.js';
 import { JsonlProcess, type JsonRecord } from '../../shared/src/jsonl-process.js';
@@ -8,6 +9,7 @@ import {
   type AgentInteraction,
   type AgentPrompt,
   type ManagedConversation,
+  type StdioMcpServer,
 } from './conversation.js';
 
 interface Turn {
@@ -48,7 +50,7 @@ export class AgentSession implements ManagedConversation {
     readonly directory: string,
   ) {}
 
-  async start() {
+  async start(mcp?: StdioMcpServer) {
     if (this.stopped) throw new Error('启动已取消。');
     if (this.connection) throw new Error('此 Agent 会话已经启动。');
     const config = this.configuration;
@@ -58,12 +60,12 @@ export class AgentSession implements ManagedConversation {
       QIYI_DEEPSEEK_API_KEY: _deepSeek,
       ...environment
     } = process.env;
-    const connection = new JsonlProcess(
-      config.executable,
-      config.arguments,
-      this.directory,
-      environment,
-    );
+    const args = [...config.arguments];
+    if (mcp && config.provider === 'pi') {
+      args.push('--extension', fileURLToPath(new URL('./pi-screen-mcp.mjs', import.meta.url)));
+      environment.QIYI_SESSION_MCP_SERVER = JSON.stringify(mcp);
+    }
+    const connection = new JsonlProcess(config.executable, args, this.directory, environment);
     this.connection = connection;
     void connection.ended.then(() => this.onClosed?.());
     connection.onEvent = (record) => {
@@ -91,6 +93,15 @@ export class AgentSession implements ManagedConversation {
           approvalsReviewer: 'user',
           sandbox: 'read-only',
           ephemeral: true,
+          ...(mcp
+            ? {
+                config: {
+                  mcp_servers: {
+                    [mcp.name]: { command: mcp.command, args: mcp.args, required: true },
+                  },
+                },
+              }
+            : {}),
         });
         if (typeof thread?.id !== 'string' || !thread.id || thread.ephemeral !== true)
           throw new Error('Codex 未确认使用临时会话。请更新 Codex 后重试。');
@@ -104,7 +115,7 @@ export class AgentSession implements ManagedConversation {
         this.acceptsImages = capabilities.agentCapabilities?.promptCapabilities?.image === true;
         const session = await connection.rpc('session/new', {
           cwd: this.directory,
-          mcpServers: [],
+          mcpServers: mcp && this.supportsImages ? [{ ...mcp, env: [] }] : [],
         });
         if (typeof session.sessionId !== 'string' || !session.sessionId)
           throw new Error('dsh 没有返回会话 ID。');
