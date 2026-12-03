@@ -1,16 +1,19 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { probePlaybackRoute } from './pipewire-diagnostics.js';
+import { PipeWirePlaybackQueue } from './pipewire-playback-queue.js';
 import { type VoiceDiagnostic } from './voice-log.js';
 
 export interface AudioStream {
   /** Queue PCM and report any silence inserted before it when starting playback. */
   play(pcm: Buffer): { prerollMs: number } | void;
+  /** Queued audio duration, including the write awaiting pipe acknowledgement. */
+  readonly pendingPlaybackMs?: number;
+  /** Estimated playout end of acknowledged writes, on the performance clock. */
+  readonly writtenPlaybackUntil?: number;
   discardPlayback?(): void;
   close(): Promise<void>;
 }
 
-const playbackPrerollMs = 120;
-const playbackResumeGapMs = 250;
 const routeProbeIntervalMs = 3000;
 
 export interface AudioPlatform {
@@ -74,11 +77,9 @@ class PipeWireStream implements AudioStream {
   private readonly firstFrame = Promise.withResolvers<void>();
   private readonly environment = audioChildEnvironment();
   private readonly processes = new Map<ChildProcessWithoutNullStreams, Promise<void>>();
-  private player?: ChildProcessWithoutNullStreams;
+  private player?: { child: ChildProcessWithoutNullStreams; queue: PipeWirePlaybackQueue };
   private readonly cancelled = new WeakSet<ChildProcessWithoutNullStreams>();
   private readonly args: string[];
-  private readonly playbackPreroll: Buffer;
-  private playbackUntil = -Infinity;
   private routeProbe?: Promise<void>;
   private nextRouteProbeAt = 0;
   private readonly frameDeadline: NodeJS.Timeout;
@@ -91,7 +92,6 @@ class PipeWireStream implements AudioStream {
     private readonly diagnostic?: VoiceDiagnostic,
     private readonly onOutputSilenced?: (silenced: boolean) => void,
   ) {
-    this.playbackPreroll = Buffer.alloc(Math.ceil((rate * playbackPrerollMs) / 1000) * 2);
     this.args = [
       '--raw',
       '--format=s16',
@@ -108,6 +108,7 @@ class PipeWireStream implements AudioStream {
     this.ready = this.firstFrame.promise;
     this.player = this.startPlayback();
     const recorder = this.start('pw-record', this.args);
+    recorder.stdin.on('error', () => this.fail(new Error('pw-record 音频管道已断开。')));
     recorder.stdin.end();
     recorder.stdout.on('data', (chunk: Buffer) => {
       if (this.closed) return;
@@ -173,71 +174,54 @@ class PipeWireStream implements AudioStream {
         ),
       ),
     );
-    processHandle.stdin.on('error', () => fail(new Error(`${command} 音频管道已断开。`)));
     processHandle.stdout.on('error', () => fail(new Error(`${command} 音频管道已断开。`)));
     return processHandle;
   }
 
   private startPlayback() {
-    const player = this.start('pw-play', this.args);
-    player.stdout.resume();
-    return player;
+    const child = this.start('pw-play', this.args);
+    child.stdout.resume();
+    const log: VoiceDiagnostic | undefined = this.diagnostic
+      ? (event, fields) => this.diagnostic?.(event, { childPid: child.pid ?? null, ...fields })
+      : undefined;
+    const queue = new PipeWirePlaybackQueue(
+      this.rate,
+      child.stdin,
+      (error) => {
+        if (this.player?.child === child) this.fail(error);
+      },
+      log,
+    );
+    return { child, queue };
+  }
+
+  get pendingPlaybackMs() {
+    return this.player?.queue.pendingMs ?? 0;
+  }
+
+  get writtenPlaybackUntil() {
+    return this.player?.queue.writtenPlaybackUntil;
   }
 
   discardPlayback() {
     const player = this.player;
     if (!player || this.closed) return;
     this.player = undefined;
-    this.playbackUntil = -Infinity;
     this.nextRouteProbeAt = 0;
-    this.cancelled.add(player);
-    this.diagnostic?.('pipewire.playback_discarded', { childPid: player.pid ?? null });
-    player.kill('SIGKILL');
-    player.stdin.destroy();
+    this.cancelled.add(player.child);
+    player.queue.stop('pipewire.playback_discarded');
+    player.child.kill('SIGKILL');
+    player.child.stdin.destroy();
   }
 
   play(pcm: Buffer) {
     if (this.closed || !pcm.length) return;
     const player = (this.player ??= this.startPlayback());
+    const playback = player.queue.play(pcm);
+    if (!playback) return;
     const now = performance.now();
-    // Prime the playback graph before speech reaches a route waking from idle.
-    const needsPreroll = now - this.playbackUntil >= playbackResumeGapMs;
-    const prerollMs = needsPreroll ? playbackPrerollMs : 0;
-    const payload = needsPreroll ? Buffer.concat([this.playbackPreroll, pcm]) : pcm;
-    const queuedBytes = player.stdin.writableLength;
-    // Realtime can deliver speech faster than the speakers play it. Leave
-    // space for short replies while still bounding a stalled player's queue.
-    if (queuedBytes + payload.length > this.rate * 2 * 10) {
-      this.diagnostic?.('pipewire.playback_overflow', {
-        childPid: player.pid ?? null,
-        queuedBytes,
-      });
-      this.fail(new Error('语音播放积压，请检查默认扬声器。'));
-      return;
-    }
     const log = this.diagnostic;
-    const childPid = player.pid ?? null;
-    const wasBlocked = player.stdin.writableNeedDrain;
-    const accepted =
-      log && needsPreroll
-        ? player.stdin.write(payload, (error) =>
-            log('pipewire.playback_write_complete', {
-              childPid,
-              ok: !error,
-              queuedBytes: player.stdin.writableLength,
-            }),
-          )
-        : player.stdin.write(payload);
-    if (log && needsPreroll) {
-      log('pipewire.playback_write', {
-        childPid,
-        audioBytes: pcm.length,
-        payloadBytes: payload.length,
-        queuedBytes,
-        accepted,
-        prerollMs,
-      });
-    }
+    const childPid = player.child.pid ?? null;
     if (
       (log || this.onOutputSilenced) &&
       childPid !== null &&
@@ -254,12 +238,7 @@ class PipeWireStream implements AudioStream {
           this.routeProbe = undefined;
         });
     }
-    if (log && !accepted && !wasBlocked) {
-      log('pipewire.playback_backpressure', { childPid, queuedBytes: player.stdin.writableLength });
-      player.stdin.once('drain', () => log('pipewire.playback_drained', { childPid }));
-    }
-    this.playbackUntil = Math.max(this.playbackUntil, now) + (payload.length * 500) / this.rate;
-    return { prerollMs };
+    return playback;
   }
 
   private fail(error: Error) {
@@ -273,6 +252,8 @@ class PipeWireStream implements AudioStream {
     if (this.closed) return this.closed;
     clearTimeout(this.frameDeadline);
     this.closed = Promise.all([...this.processes.values(), this.routeProbe]).then(() => {});
+    this.player?.queue.stop('pipewire.playback_closed');
+    this.player = undefined;
     this.firstFrame.reject(new Error('音频采集已停止。'));
     for (const child of this.processes.keys()) {
       child.kill('SIGKILL');

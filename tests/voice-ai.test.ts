@@ -277,6 +277,9 @@ function simulatedAudio() {
   let capture: (pcm: Buffer) => void = () => assert.fail('音频设备尚未打开');
   let reportOutput: ((silenced: boolean) => void) | undefined;
   let closed = 0;
+  let holdWrites = false;
+  let pendingMs = 0;
+  let writtenUntil = 0;
   const played: Buffer[] = [];
   const platform: AudioPlatform = {
     supported: true,
@@ -294,6 +297,19 @@ function simulatedAudio() {
       return {
         play(data) {
           played.push(data);
+          const durationMs = (data.length * 500) / rate;
+          if (holdWrites) pendingMs += durationMs;
+          else writtenUntil = Math.max(writtenUntil, performance.now()) + durationMs;
+        },
+        get pendingPlaybackMs() {
+          return pendingMs;
+        },
+        get writtenPlaybackUntil() {
+          return writtenUntil;
+        },
+        discardPlayback() {
+          pendingMs = 0;
+          writtenUntil = 0;
         },
         async close() {
           closed++;
@@ -304,6 +320,14 @@ function simulatedAudio() {
   return {
     platform,
     played,
+    holdPlayback() {
+      holdWrites = true;
+    },
+    drainPlayback() {
+      holdWrites = false;
+      writtenUntil = Math.max(writtenUntil, performance.now()) + pendingMs;
+      pendingMs = 0;
+    },
     reportOutput: (silenced: boolean) => reportOutput?.(silenced),
     closed: () => closed,
     feed: (pcm: Buffer, repeats = 1) => {
@@ -339,6 +363,8 @@ function clockedVoice(
   return {
     voice,
     diagnostics,
+    holdPlayback: hardware.holdPlayback,
+    drainPlayback: hardware.drainPlayback,
     capture: hardware.feed,
     advanceTo(time: number) {
       while (now < time) {
@@ -354,6 +380,59 @@ function clockedVoice(
     },
   };
 }
+
+test('voice interrupts pending pipe writes even after the estimated playout time', async (t) => {
+  let events!: VoiceLiveEvents;
+  const { voice, tick, advanceTo, holdPlayback, drainPlayback } = clockedVoice(t, () => ({
+    sampleRate: 24_000,
+    async start(callbacks) {
+      events = callbacks;
+    },
+    sendAudio: () => true,
+    async close() {},
+  }));
+  await voice.start();
+  for (let i = 0; i < 3; i++) tick(numberedFrame(i + 1));
+  await Promise.resolve();
+  holdPlayback();
+  events.audio(speechFrame);
+  advanceTo(1000);
+  assert.equal(events.interruptAudio!(), 20);
+  assert.equal(events.interruptAudio!(), 0);
+  drainPlayback();
+  events.audio(speechFrame);
+  advanceTo(1040);
+  assert.equal(events.interruptAudio!(), 0);
+});
+
+test('idle disconnect waits through a delayed write and the subsequent idle window', async (t) => {
+  let events!: VoiceLiveEvents;
+  const { voice, tick, advanceTo, holdPlayback, drainPlayback, diagnostics } = clockedVoice(
+    t,
+    () => ({
+      sampleRate: 24_000,
+      async start(callbacks) {
+        events = callbacks;
+      },
+      sendAudio: () => true,
+      async close() {},
+    }),
+    { ...defaultVoiceSettings, activeIdleSeconds: 0.1 },
+  );
+  await voice.start();
+  for (let i = 0; i < 3; i++) tick(numberedFrame(i + 1));
+  await Promise.resolve();
+  advanceTo(200);
+  holdPlayback();
+  events.audio(speechFrame);
+  advanceTo(1018); // The pipe acknowledges between two 20 ms ticks.
+  assert.ok(!diagnostics.includes('cloud.closing'));
+  drainPlayback();
+  advanceTo(1139);
+  assert.ok(!diagnostics.includes('cloud.closing'));
+  advanceTo(1140);
+  assert.ok(diagnostics.includes('cloud.closing'));
+});
 
 for (const captureFirst of [false, true]) {
   test(`connected voice preserves all nine lead frames with ${captureFirst ? 'capture' : 'send'} first`, async (t) => {
@@ -1616,7 +1695,7 @@ test('PipeWire checks the linked output device route behind a Bluetooth loopback
 });
 
 test(
-  'PipeWire primes the first reply without inserting a gap between adjacent chunks',
+  'PipeWire primes adjacent chunks once and starts clean after a backlogged reply is interrupted',
   {
     skip: process.platform !== 'linux',
   },
@@ -1655,6 +1734,16 @@ test(
           () => statSync(output, { throwIfNoEntry: false })?.size === expected.length,
         );
         assert.deepEqual(await readFile(output), expected);
+        stream.play(Buffer.alloc(700_000, 42));
+        assert.ok(stream.pendingPlaybackMs! > 10_000);
+        stream.discardPlayback!();
+        assert.equal(stream.pendingPlaybackMs, 0);
+        assert.deepEqual(stream.play(speechFrame), { prerollMs: 120 });
+        const nextReply = Buffer.concat([preroll, speechFrame]);
+        await eventually(
+          () => statSync(output, { throwIfNoEntry: false })?.size === nextReply.length,
+        );
+        assert.deepEqual(await readFile(output), nextReply);
       } finally {
         await stream.close();
       }

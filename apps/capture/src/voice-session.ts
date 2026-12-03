@@ -82,6 +82,15 @@ interface ScreenVoiceTarget {
 
 type VoiceState = 'stopped' | 'starting' | 'waiting' | 'connecting' | 'listening' | 'stopping';
 
+function observePlaybackEnd(cloud: LiveConnection, stream: AudioStream | undefined, now: number) {
+  const writtenUntil = stream?.writtenPlaybackUntil ?? 0;
+  const queuedMs = stream?.pendingPlaybackMs ?? 0;
+  // Pending PCM follows audio already in the pipe. Keep the observed end for the idle window.
+  const pipeEnd = queuedMs > 0 ? Math.max(now, writtenUntil) + queuedMs : writtenUntil;
+  cloud.playbackUntil = Math.max(cloud.playbackUntil, pipeEnd);
+  return cloud.playbackUntil;
+}
+
 function replyAudioSummary(audio: LiveConnection['replyAudio'], rate: number) {
   if (!audio) return undefined;
   return {
@@ -297,7 +306,8 @@ export class VoiceSession {
       },
       interruptAudio: () => {
         if (!this.active(run, cloud) || !run.stream?.discardPlayback) return 0;
-        const remaining = Math.max(0, cloud.playbackUntil - performance.now());
+        const now = performance.now();
+        const remaining = Math.max(0, observePlaybackEnd(cloud, run.stream, now) - now);
         if (remaining > 0) run.stream.discardPlayback();
         cloud.playbackUntil = 0;
         return remaining;
@@ -363,10 +373,11 @@ export class VoiceSession {
     if (!this.active(run, cloud)) return;
     const now = performance.now();
     const pending = cloud.pendingReply;
+    const playbackEnd = observePlaybackEnd(cloud, run.stream, now);
     if (
       !cloud.responding &&
       !cloud.delegates &&
-      now - Math.max(cloud.lastActivity, cloud.playbackUntil) >=
+      now - Math.max(cloud.lastActivity, playbackEnd) >=
         (pending ? run.responseWaitMs : run.idleMs) &&
       !run.input.hasAudio(now)
     ) {
