@@ -45,14 +45,15 @@ capture.onExit = (error) => {
 };
 async function shutdown(code = 0) {
   if (closing) return closing;
-  closing = (async () => {
+  closing = Promise.resolve().then(async () => {
     process.stdin.pause();
-    // Exit promptly after releasing the capture helper. Uncertain uploads keep
-    // their durable operation ID and require a user-initiated retry next time.
-    await capture.close();
-    if (!active.size) controller.close();
-    process.exit(code);
-  })();
+    controller.connection.cancelRequests();
+    await Promise.all([capture.close(), ...active.values()]);
+    controller.close();
+    // Bound a shutdown even if the parent has stopped reading IPC output.
+    const deadline = setTimeout(() => process.exit(code), 500);
+    process.stdout.end(() => { clearTimeout(deadline); process.exit(code); });
+  });
   return closing;
 }
 const request = z
@@ -69,13 +70,17 @@ process.stdin.on('data', (chunk: Buffer) => {
     try {
       if (line.length > 2 * 1024 * 1024) throw new Error('请求过大');
       const input = request.parse(JSON.parse(line.toString('utf8')));
+      if (active.has(input.id)) {
+        emit({ event: 'warning', data: { message: '忽略重复请求 ID' } });
+        continue;
+      }
       if (input.method === 'shutdown') {
         emit({ id: input.id, result: {} });
         void shutdown();
         return;
       }
-      if (active.has(input.id) || active.size >= 64) {
-        emit({ id: input.id, error: { message: '重复请求或等待请求过多' } });
+      if (active.size >= 64) {
+        emit({ id: input.id, error: { message: '等待请求过多' } });
         continue;
       }
       const work = controller

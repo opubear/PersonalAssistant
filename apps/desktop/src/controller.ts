@@ -37,8 +37,10 @@ export class DesktopController {
         await this.refreshContext();
         return { ...initial, assistant: { localDirectory: this.directory, server: this.connection.status(), manualUpload: true } };
       }
-      case 'memory/list': return this.store.list('memories').map(memory => ({ ...memory,
-        sourceId: this.publications.source(memory.id), storage: this.publications.status(memory, this.connection.status().configured ? this.connection.remote().identity : undefined) }));
+      case 'memory/list': {
+        const target = this.connection.status().configured ? this.connection.remote().identity : undefined;
+        return this.publications.memoryRows(this.store.list('memories'), target);
+      }
       case 'memory/save': {
         const input = z.object({ memory: memoryInputSchema, id: z.string().optional(), revision: z.number().int().positive().optional(), sourceId: z.string().optional() }).strict().parse(params);
         if (input.id) this.publications.assertIdle(input.id);
@@ -54,6 +56,7 @@ export class DesktopController {
         const input = versioned.parse(params);
         this.publications.assertIdle(input.id);
         const result = await this.local.dispatch({ method: 'memories.delete', params: input });
+        this.publications.forgetMemory(input.id);
         await this.refreshContext();
         return result;
       }

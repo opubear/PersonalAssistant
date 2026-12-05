@@ -1,10 +1,13 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
+const maxFrameBytes = 64 * 1024 * 1024;
+
 export class CaptureClient {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   private sequence = 0;
-  private buffer = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private frameBytes = 0;
   private closing = false;
   readonly ended: Promise<void>;
   onEvent: (name: string, data: Record<string, unknown>) => void = () => {};
@@ -17,12 +20,10 @@ export class CaptureClient {
     this.ended = new Promise(resolve => this.child.once('close', () => resolve()));
     this.child.stdout.on('data', (data: Buffer) => this.consume(data));
     this.child.stderr.on('data', (data: Buffer) => process.stderr.write(data));
-    this.child.stdin.on('error', error => this.fail(error));
-    this.child.once('error', error => { this.fail(error); this.onExit(error); });
+    this.child.stdin.on('error', error => this.terminate(error));
+    this.child.once('error', error => this.terminate(error));
     this.child.once('close', code => {
-      const error = new Error(`截图服务已退出（${code}）`);
-      this.fail(error);
-      if (!this.closing) this.onExit(error);
+      if (!this.closing) this.terminate(new Error(`截图服务已退出（${code}）`));
     });
   }
   request(method: string, params: unknown = {}): Promise<unknown> {
@@ -37,27 +38,53 @@ export class CaptureClient {
     });
   }
   private consume(data: Buffer) {
-    this.buffer = Buffer.concat([this.buffer, data]);
-    let newline: number;
-    while ((newline = this.buffer.indexOf(10)) >= 0) {
-      const line = this.buffer.subarray(0, newline).toString('utf8');
-      this.buffer = this.buffer.subarray(newline + 1);
-      try {
-        const value = JSON.parse(line);
-        if (typeof value.event === 'string') this.onEvent(value.event, value.data ?? {});
-        else {
-          const pending = this.pending.get(value.id);
-          this.pending.delete(value.id);
-          if (value.error) pending?.reject(new Error(value.error.message));
-          else pending?.resolve(value.result);
-        }
-      } catch { this.fail(new Error('截图服务返回无效 JSON')); this.child.kill(); }
+    let start = 0;
+    while (!this.closing && start < data.length) {
+      const newline = data.indexOf(10, start);
+      const chunk = data.subarray(start, newline < 0 ? data.length : newline);
+      this.frameBytes += chunk.length;
+      if (this.frameBytes > maxFrameBytes) {
+        this.terminate(new Error('截图服务响应过大'));
+        return;
+      }
+      if (chunk.length) this.chunks.push(chunk);
+      if (newline < 0) return;
+      start = newline + 1;
+      const line = (this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks, this.frameBytes)).toString('utf8');
+      this.chunks = [];
+      this.frameBytes = 0;
+      let value;
+      try { value = JSON.parse(line); }
+      catch { this.terminate(new Error('截图服务返回无效 JSON')); return; }
+      if (value && typeof value.event === 'string') {
+        try { this.onEvent(value.event, value.data ?? {}); }
+        catch (error) { console.error('处理截图服务事件失败', error); }
+      } else if (value && typeof value.id === 'string' && ('result' in value || typeof value.error?.message === 'string')) {
+        const pending = this.pending.get(value.id);
+        this.pending.delete(value.id);
+        if (value.error) pending?.reject(new Error(value.error.message));
+        else pending?.resolve(value.result);
+      } else this.terminate(new Error('截图服务返回无效记录'));
     }
-    if (this.buffer.length > 64 * 1024 * 1024) { this.fail(new Error('截图服务响应过大')); this.child.kill(); }
   }
-  private fail(error: Error) { for (const pending of this.pending.values()) pending.reject(error); this.pending.clear(); }
+  private seal(error: Error) {
+    this.closing = true;
+    this.chunks = [];
+    this.frameBytes = 0;
+    for (const pending of this.pending.values()) pending.reject(error);
+    this.pending.clear();
+  }
+  private terminate(error: Error) {
+    if (this.closing) return;
+    this.seal(error);
+    this.child.kill();
+    this.onExit(error);
+  }
   async close() {
-    if (!this.closing) { this.closing = true; this.child.stdin.end(); }
+    if (!this.closing) {
+      this.seal(new Error('截图服务正在关闭'));
+      this.child.stdin.end();
+    }
     const timer = setTimeout(() => this.child.kill('SIGKILL'), 4500);
     await this.ended;
     clearTimeout(timer);
