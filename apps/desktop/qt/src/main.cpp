@@ -41,7 +41,8 @@ int main(int argc, char **argv) {
     captureBackend = appDirectory.filePath("../Resources/desktop/capture-service");
 #else
     const auto assistantDirectory = QDir(appDirectory.filePath("../.."));
-    script = assistantDirectory.filePath("dist/desktop/main.js");
+    const auto packagedScript = appDirectory.filePath("desktop/main.js");
+    script = QFileInfo::exists(packagedScript) ? packagedScript : assistantDirectory.filePath("dist/desktop/main.js");
     captureBackend = appDirectory.filePath("qiyi-capture-service");
 #ifdef Q_OS_WIN
     captureBackend += ".exe";

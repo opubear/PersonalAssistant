@@ -39,18 +39,9 @@ CONF
     mkdir -p "$helper_dir/Contents/MacOS"
     cp "$binary_dir/qiyi-native-service" "$helper_dir/Contents/MacOS/qiyi-capture-service"
     cp "$qiyi_capture_package/Resources/Info.plist" "$helper_dir/Contents/Info.plist"
-    cp "$qiyi_root/dist/desktop/main.js" "$resource_dir/desktop/main.js"
-    cp "$qiyi_root/dist/desktop/capture-service.js" "$resource_dir/desktop/capture-service.js"
-    cp "$qiyi_root/dist/desktop/screen-frame-mcp.mjs" "$qiyi_root/dist/desktop/pi-screen-mcp.mjs" "$resource_dir/desktop/"
+    node "$qiyi_root/scripts/stage-desktop-runtime.mjs" "$resource_dir/desktop"
     node "$qiyi_root/scripts/write-capture-launcher.mjs" --output "$resource_dir/desktop/capture-service" \
         --entry "$resource_dir/desktop/capture-service.js" --native-backend "$helper_dir/Contents/MacOS/qiyi-capture-service"
-    /usr/bin/ditto "$qiyi_root/node_modules/pngjs" "$resource_dir/desktop/node_modules/pngjs"
-    /usr/bin/ditto "$qiyi_root/node_modules/zod" "$resource_dir/desktop/node_modules/zod"
-    mkdir -p "$resource_dir/desktop/node_modules/@echogarden"
-    /usr/bin/ditto "$qiyi_root/node_modules/@echogarden/fvad-wasm" "$resource_dir/desktop/node_modules/@echogarden/fvad-wasm"
-    cat > "$resource_dir/desktop/package.json" <<'JSON'
-{"type":"module"}
-JSON
     /usr/bin/codesign --force --sign - --identifier local.qiyi.capture \
         --requirements '=designated => identifier "local.qiyi.capture"' "$helper_dir"
     /usr/bin/codesign --force --sign - --identifier local.qiyi.desktop \
@@ -62,5 +53,12 @@ JSON
 else
     node "$qiyi_root/scripts/write-capture-launcher.mjs" --output "$qiyi_qt_build/qiyi-capture-service" \
         --entry "$qiyi_root/dist/desktop/capture-service.js" --platform-helper "$qiyi_qt_build/qiyi-linux-platform"
-    echo "个人助手桌面端已生成：$qiyi_qt_build/Qiyi"
+    install_dir="$qiyi_root/.local/desktop-build/Qiyi-linux"
+    rm -rf -- "$install_dir"
+    mkdir -p "$install_dir"
+    cp "$qiyi_qt_build/Qiyi" "$qiyi_qt_build/qiyi-linux-platform" "$qiyi_qt_build/wayland-screen.py" "$install_dir/"
+    node "$qiyi_root/scripts/stage-desktop-runtime.mjs" "$install_dir/desktop"
+    node "$qiyi_root/scripts/write-capture-launcher.mjs" --output "$install_dir/qiyi-capture-service" \
+        --entry "$install_dir/desktop/capture-service.js" --platform-helper "$install_dir/qiyi-linux-platform"
+    echo "个人助手桌面端已生成：$install_dir/Qiyi"
 fi
