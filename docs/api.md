@@ -83,11 +83,12 @@ SSH：将同一个 JSON 对象写到网关 stdin，读 stdout 上的一份 JSON 
 
 ## 限制与错误
 
-- 请求体 4 MiB；一个导入 RPC 最多 50 条，SDK 默认每 25 条发送。
+- HTTP、Bridge 和 SSH 的 RPC JSON 请求体上限均为 32 MiB；一个导入 RPC 最多 50 条，SDK 默认每 25 条发送。
 - externalId 最长 512 字符；聊天 identity 的 conversationId/messageId 各最长 240 字符，identity 与 externalId 均不可通过编辑接口更改。
 - 一条原始记录最多 20,000 字符，元数据最多 32 个字段和 8,000 字符；浏览器和文件采集器单文件最多 20 MiB。
 - AI 单批最多 25 条、约 70,000 字符，85 秒模型超时；网关与传输留有额外超时余量。
-- SSH stdout 最多 16 MiB，stderr 只保留末尾 2,000 字符。大量数据应分批读取；完整数据库使用备份流程。
+- 记忆图片原件上限 20 MiB，文本原件上限 64 KiB。RPC 上限以包含 Base64 和元数据的 JSON 字节计。
+- SSH 网关 JSON 响应最多 32 MiB，stderr 只保留末尾 2,000 字符。大量数据应分批读取；完整数据库使用备份流程。
 - 工具输入 JSON 最多 32,000 字符，结果最多 32,000 字符。
 - ID、类型、状态和日期严格校验；未知方法返回 `METHOD_NOT_FOUND`。
 - 常见错误：`UNAUTHORIZED`、`VALIDATION_ERROR`、`CONFLICT`、`SOURCE_DISABLED`、`AI_NOT_CONFIGURED`、`ANALYSIS_BUSY`、`NOTHING_TO_ANALYZE`、`ANALYSIS_STALE`、`MODEL_INVALID_EVIDENCE`、`INVALID_JOB_STATE`、`SSH_FAILED`、`INVALID_RESPONSE`、`INVALID_IMPORT_ID`、`LEGACY_ID_AMBIGUOUS`。

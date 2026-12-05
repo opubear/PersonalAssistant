@@ -1,7 +1,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import { timingSafeEqual } from 'node:crypto';
 import { installErrors } from '@qiyi/http-support';
-import { AppError } from '@qiyi/contracts';
+import { AppError, maxRpcBodyBytes } from '@qiyi/contracts';
 import type { AssistantService } from './service.js';
 import { AssistantClient } from '@qiyi/client';
 import { registerMcpRoutes } from './mcp/http.js';
@@ -22,7 +22,7 @@ export function createServer(
   const app = Fastify({
     logger: logger ? { redact: ['req.headers.authorization'] } : false,
     // A manually selected image may be 20 MiB before base64 encoding.
-    bodyLimit: 32 * 1024 * 1024,
+    bodyLimit: maxRpcBodyBytes,
     requestTimeout: 120_000,
   });
   installErrors(app);

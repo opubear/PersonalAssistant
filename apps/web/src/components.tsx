@@ -134,7 +134,8 @@ export function MemoryCard({
   onEdit: (memory: Memory) => void;
   compact?: boolean;
 }) {
-  const { confirmMemory, deleteMemory, busy } = useMemoryCardViewModel({ memory, onEdit, compact });
+  const { attachment, downloading, downloadAttachment, confirmMemory, deleteMemory, busy } =
+    useMemoryCardViewModel({ memory });
   return (
     <article className={`memory-card ${compact ? 'compact' : ''}`}>
       <div className="memory-card-top">
@@ -145,6 +146,22 @@ export function MemoryCard({
       </div>
       <h3>{memory.title}</h3>
       <p className="memory-content">{memory.content}</p>
+      {memory.summary?.trim() && (
+        <details className="memory-summary">
+          <summary>概述</summary>
+          <p>{memory.summary}</p>
+        </details>
+      )}
+      {attachment && (
+        <button
+          type="button"
+          className="button secondary memory-attachment"
+          onClick={() => void downloadAttachment()}
+          disabled={downloading}
+        >
+          {downloading ? '正在读取原件…' : `下载原件 · ${attachment.label} · ${attachment.size}`}
+        </button>
+      )}
       {memory.evidenceStale && (
         <p className="stale">
           <AlertCircle size={13} /> 依据已变更，请重新核对

@@ -17,11 +17,11 @@ export async function syncLocal(): Promise<void> {
   const body = (await response.json()) as { ok: boolean; error?: { message: string } };
   if (!response.ok || !body.ok) throw new Error(body.error?.message ?? '同步失败');
 }
-export function download(name: string, content: string, type = 'application/json'): void {
+export function download(name: string, content: BlobPart, type = 'application/json'): void {
   const url = URL.createObjectURL(new Blob([content], { type }));
   const link = document.createElement('a');
   link.href = url;
   link.download = name;
   link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }

@@ -58,53 +58,83 @@ test('backend requires authentication and validates unknown methods', async () =
   }
 });
 
-test('bridge blocks cross-origin requests and DNS rebinding hosts', async () => {
-  const f = fixture();
-  const runtime = new AdapterRuntime(f.client, {
-    deviceId: 'bridge-test',
-    pollIntervalMs: 5000,
+for (const development of [false, true]) {
+  test(`bridge restricts origins with development mode ${development}`, async () => {
+    const f = fixture();
+    const runtime = new AdapterRuntime(f.client, {
+      deviceId: 'bridge-test',
+      pollIntervalMs: 5000,
+    });
+    const app = await createBridge({
+      port: 4311,
+      development,
+      mode: 'http',
+      runtime,
+      transport: {
+        request: async (method, params) => ({
+          ok: true,
+          data: await f.service.dispatch({ method, params }),
+        }),
+      },
+    });
+    try {
+      const payload = { method: 'snapshot.get', params: {} };
+      const badOrigin = await app.inject({
+        method: 'POST',
+        url: '/api/rpc',
+        headers: { host: '127.0.0.1:4311', origin: 'https://evil.example' },
+        payload,
+      });
+      assert.equal(badOrigin.statusCode, 403);
+      const badHost = await app.inject({
+        method: 'POST',
+        url: '/api/rpc',
+        headers: { host: 'evil.example:4311' },
+        payload,
+      });
+      assert.equal(badHost.statusCode, 403);
+      const vite = await app.inject({
+        method: 'POST',
+        url: '/api/rpc',
+        headers: { host: '127.0.0.1:4311', origin: 'http://127.0.0.1:5173' },
+        payload,
+      });
+      assert.equal(vite.statusCode, development ? 200 : 403);
+      for (const origin of [undefined, 'HTTP://LOCALHOST:4311']) {
+        const good = await app.inject({
+          method: 'POST',
+          url: '/api/rpc',
+          headers: {
+            host: 'LOCALHOST:4311',
+            ...(origin ? { origin } : {}),
+            'content-type': 'Application/JSON; Charset=UTF-8',
+          },
+          payload: JSON.stringify(payload),
+        });
+        assert.equal(good.statusCode, 200);
+        assert.equal(good.json().ok, true);
+        assert.equal(good.headers['cache-control'], 'no-store');
+      }
+      for (const [headers, status] of [
+        [{ origin: 'null', host: 'localhost:4311' }, 403],
+        [{ host: '[::1]:4311' }, 403],
+        [{ host: 'localhost:4311', 'content-type': 'application/json-not' }, 415],
+        [{ host: 'localhost:4311' }, 415],
+      ] as const) {
+        const response = await app.inject({
+          method: 'POST',
+          url: '/api/rpc',
+          headers,
+          payload: '{}',
+        });
+        assert.equal(response.statusCode, status);
+      }
+    } finally {
+      await app.close();
+      f.store.close();
+    }
   });
-  const app = await createBridge({
-    port: 4311,
-    mode: 'http',
-    runtime,
-    transport: {
-      request: async (method, params) => ({
-        ok: true,
-        data: await f.service.dispatch({ method, params }),
-      }),
-    },
-  });
-  try {
-    const payload = { method: 'snapshot.get', params: {} };
-    const badOrigin = await app.inject({
-      method: 'POST',
-      url: '/api/rpc',
-      headers: { host: '127.0.0.1:4311', origin: 'https://evil.example' },
-      payload,
-    });
-    assert.equal(badOrigin.statusCode, 403);
-    const badHost = await app.inject({
-      method: 'POST',
-      url: '/api/rpc',
-      headers: { host: 'evil.example:4311' },
-      payload,
-    });
-    assert.equal(badHost.statusCode, 403);
-    const good = await app.inject({
-      method: 'POST',
-      url: '/api/rpc',
-      headers: { host: '127.0.0.1:4311', origin: 'http://127.0.0.1:5173' },
-      payload,
-    });
-    assert.equal(good.statusCode, 200);
-    assert.equal(good.json().ok, true);
-    assert.equal(good.headers['cache-control'], 'no-store');
-  } finally {
-    await app.close();
-    f.store.close();
-  }
-});
+}
 
 test('real gateway process forwards stdin JSON to a live loopback backend', async () => {
   const f = fixture();
@@ -287,4 +317,34 @@ test('production static hosting serves assets and SPA routes while preserving re
     f.store.close();
     await rm(root, { recursive: true });
   }
+});
+
+test('HTTP transport reports upstream non-JSON errors and preserves structured HTTP errors', async () => {
+  for (const status of [502, 504]) {
+    const client = new AssistantClient(
+      new HttpTransport(
+        'http://localhost/rpc',
+        undefined,
+        async () => new Response('<html>private upstream error detail</html>', { status }),
+      ),
+    );
+    await assert.rejects(client.call('snapshot.get', {}), {
+      code: 'TRANSPORT_ERROR',
+      status,
+      message: new RegExp('未返回 JSON.*' + status),
+    });
+  }
+  const client = new AssistantClient(
+    new HttpTransport('http://localhost/rpc', undefined, async () =>
+      Response.json(
+        { ok: false, error: { code: 'CONFLICT', message: '记录已更改' } },
+        { status: 409 },
+      ),
+    ),
+  );
+  await assert.rejects(client.call('snapshot.get', {}), {
+    code: 'CONFLICT',
+    status: 409,
+    message: '记录已更改',
+  });
 });

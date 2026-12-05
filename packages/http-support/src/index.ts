@@ -24,11 +24,13 @@ export function installErrors(app: FastifyInstance): void {
       typeof error === 'object' && error !== null && 'statusCode' in error
         ? Number(error.statusCode)
         : 500;
-    if (status === 413)
+    if (status === 413) {
+      const limit = request.routeOptions.bodyLimit ?? app.initialConfig.bodyLimit;
       return reply.code(413).send({
         ok: false,
-        error: { code: 'BODY_TOO_LARGE', message: '请求超过 4 MiB，请拆分批次' },
+        error: { code: 'BODY_TOO_LARGE', message: `请求超过 ${limit! / (1024 * 1024)} MiB，请缩小附件或拆分批次` },
       });
+    }
     request.log.error({ err: error }, 'Request failed');
     return reply
       .code(status >= 400 && status < 500 ? status : 500)

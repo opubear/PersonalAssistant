@@ -14,7 +14,7 @@
     "setup": "node scripts/setup.mjs",
     "dev": "node scripts/dev.mjs",
     "dev:server": "tsx watch --conditions=qiyi-source apps/server/src/main.ts",
-    "dev:bridge": "tsx watch --conditions=qiyi-source apps/bridge/src/main.ts",
+    "dev:bridge": "tsx watch --conditions=qiyi-source apps/bridge/src/main.ts --development",
     "dev:web": "vite --config apps/web/vite.config.ts",
     "daemon": "tsx --conditions=qiyi-source apps/daemon/src/main.ts",
     "build:packages": "node scripts/build-packages.mjs",

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { AppError, type RpcMethod } from '@qiyi/contracts';
+import { AppError, maxRpcBodyBytes, rpcReplySchema, type RpcMethod } from '@qiyi/contracts';
 import { AssistantClient, HttpTransport, type Transport } from './index.js';
 
 export type SshOptions = {
@@ -45,7 +45,17 @@ export class SshTransport implements Transport {
   }
 
   async request(method: RpcMethod, params: unknown): Promise<unknown> {
-    return runJsonProcess(this.options.executable ?? 'ssh', this.args, { method, params });
+    return runJsonProcess(
+      this.options.executable ?? 'ssh',
+      this.args,
+      { method, params },
+      115_000,
+      {
+        request: maxRpcBodyBytes,
+        response: maxRpcBodyBytes + 1,
+        acceptRpcErrorOnExit: true,
+      },
+    );
   }
 }
 
@@ -54,7 +64,22 @@ export function runJsonProcess(
   args: string[],
   input: unknown,
   timeoutMs = 115_000,
+  {
+    request: requestLimit = Infinity,
+    response: responseLimit = 16 * 1024 * 1024,
+    acceptRpcErrorOnExit = false,
+  } = {},
 ): Promise<unknown> {
+  const payload = JSON.stringify(input);
+  if (Buffer.byteLength(payload) > requestLimit)
+    return Promise.reject(
+      new AppError(
+        'BODY_TOO_LARGE',
+        `请求超过 ${requestLimit / (1024 * 1024)} MiB，请缩小附件或拆分批次`,
+        413,
+      ),
+    );
+  const responseMiB = Math.floor(responseLimit / (1024 * 1024));
   return new Promise((resolve, reject) => {
     const processGroup = process.platform !== 'win32';
     const child = spawn(executable, args, {
@@ -66,6 +91,7 @@ export function runJsonProcess(
     let size = 0;
     let stderr = '';
     let failure: Error | undefined;
+    let writeError: Error | undefined;
     const abort = (error: Error) => {
       failure ??= error;
       if (processGroup && child.pid) {
@@ -82,14 +108,15 @@ export function runJsonProcess(
     );
     child.stdout.on('data', (chunk: Buffer) => {
       size += chunk.length;
-      if (size > 16 * 1024 * 1024) abort(new AppError('RESPONSE_TOO_LARGE', '网关响应超过 16 MiB'));
+      if (size > responseLimit)
+        abort(new AppError('RESPONSE_TOO_LARGE', `网关响应超过 ${responseMiB} MiB，请分批读取`));
       else chunks.push(chunk);
     });
     child.stderr.on('data', (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-2000);
     });
     child.stdin.on('error', (error) => {
-      failure ??= error;
+      writeError = error;
     });
     child.on('error', (error) => {
       clearTimeout(timer);
@@ -98,15 +125,25 @@ export function runJsonProcess(
     child.on('close', (code) => {
       clearTimeout(timer);
       if (failure) return reject(failure);
-      if (code !== 0)
-        return reject(new AppError('SSH_FAILED', `SSH 网关失败（${code}）：${stderr.trim()}`));
+      const exitError =
+        code === 0
+          ? undefined
+          : new AppError('SSH_FAILED', `SSH 网关失败（${code}）：${stderr.trim()}`);
+      if (!acceptRpcErrorOnExit && (exitError || writeError)) return reject(exitError ?? writeError);
       try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (exitError && !(value?.ok === false && rpcReplySchema.safeParse(value).success))
+          return reject(exitError);
+        resolve(value);
       } catch (cause) {
-        reject(new Error('网关未返回合法 JSON；请检查远端 stdout 是否混入登录提示', { cause }));
+        reject(
+          exitError ??
+            writeError ??
+            new Error('网关未返回合法 JSON；请检查远端 stdout 是否混入登录提示', { cause }),
+        );
       }
     });
-    child.stdin.end(JSON.stringify(input) + '\n');
+    child.stdin.end(payload + '\n');
   });
 }
 

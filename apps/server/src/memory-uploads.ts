@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, renameSync, lstatSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { AppError, type Memory, type RpcParsedParams } from '@qiyi/contracts';
+import { AppError, maxMemoryAttachmentBytes, type Memory, type RpcParsedParams } from '@qiyi/contracts';
 import { Store, assertRevision } from './store.js';
 
 /** User-selected snapshots. This endpoint is deliberately absent from MCP tools. */
@@ -59,8 +59,15 @@ export class MemoryUploads {
     const attachment = this.store.need('memories', id).attachment;
     if (!attachment) throw new AppError('NOT_FOUND', '这条记忆没有上传原件', 404);
     const path = this.assetPath(attachment.id);
-    if (!lstatSync(path).isFile()) throw new AppError('INVALID_ASSET', '服务器原件不是有效文件');
-    const data = readFileSync(path);
+    let data: Buffer;
+    try {
+      if (!lstatSync(path).isFile()) throw new AppError('INVALID_ASSET', '服务器原件不是有效文件');
+      data = readFileSync(path);
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? ''))
+        throw new AppError('ATTACHMENT_NOT_FOUND', '服务器上的原件文件已缺失，请从桌面重新发布可用的原件', 404);
+      throw error;
+    }
     if (data.length !== attachment.size || createHash('sha256').update(data).digest('hex') !== attachment.id)
       throw new AppError('INVALID_ASSET', '服务器原件校验失败');
     return { mimeType: attachment.mimeType, data: data.toString('base64') };
@@ -68,7 +75,7 @@ export class MemoryUploads {
 
   private saveAttachment(input: NonNullable<RpcParsedParams<'memories.upload'>['attachment']>): NonNullable<Memory['attachment']> {
     const data = Buffer.from(input.data, 'base64');
-    if (!data.length || data.length > 20 * 1024 * 1024 || data.toString('base64') !== input.data)
+    if (!data.length || data.length > maxMemoryAttachmentBytes || data.toString('base64') !== input.data)
       throw new AppError('INVALID_ASSET', '原件编码无效或超过 20 MiB');
     const valid = input.mimeType === 'image/png' ? data.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))
       : input.mimeType === 'image/jpeg' ? data.subarray(0, 3).equals(Buffer.from([255,216,255]))

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { request as httpRequest } from 'node:http';
+import http from 'node:http';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { McpServer } from '@modelcontextprotocol/server';
@@ -18,6 +18,20 @@ import { registerMcpRoutes } from '../apps/server/src/mcp/http.js';
 import { optionalMcpConfig, readMcpConfig } from '../apps/server/src/mcp/config.js';
 import { createServer } from '../apps/server/src/http.js';
 import { fixture, memory } from './helpers.js';
+
+// These fixtures own their loopback servers. Scoped test hooks restore the
+// process defaults used by callers that deliberately exercise proxy behavior.
+let restoreProxy: (() => void) | undefined;
+test.before(() => {
+  // Node treats a configuration with no proxy URL as a no-op. Any proxy
+  // configuration with a wildcard bypass installs a direct dispatcher.
+  restoreProxy = http.setGlobalProxyFromEnv?.({
+    HTTP_PROXY: 'http://127.0.0.1:9',
+    HTTPS_PROXY: 'http://127.0.0.1:9',
+    NO_PROXY: '*',
+  });
+});
+test.after(() => restoreProxy?.());
 
 const token = 'synthetic-mcp-token-at-least-32-characters';
 const apiToken = 'synthetic-admin-token-at-least-32-characters';
@@ -298,9 +312,13 @@ test('HTTP MCP authenticates every request and rejects DNS rebinding, cross-orig
     }
     // fetch normalizes Host; exercise the actual HTTP wire for rebinding protection.
     const badHost = await new Promise<number | undefined>((resolve, reject) => {
-      const req = httpRequest(
+      const req = http.request(
         mcp.url,
-        { method: 'POST', headers: { ...headers, host: `evil.example:${mcp.url.port}` } },
+        {
+          method: 'POST',
+          agent: false,
+          headers: { ...headers, host: `evil.example:${mcp.url.port}` },
+        },
         (res) => {
           res.resume();
           res.on('end', () => resolve(res.statusCode));

@@ -4,6 +4,7 @@ import {
   profileInputSchema,
   profileSchema,
   memoryInputSchema,
+  maxMemoryAttachmentBytes,
   memorySchema,
   sourceInputSchema,
   sourceSchema,
@@ -23,9 +24,13 @@ import {
 const text = (max: number) => z.string().trim().min(1).max(max);
 const emptySchema = z.object({}).strict();
 const versionedId = z.object({ id: idSchema, revision: z.number().int().positive() }).strict();
+// The largest attachment plus base64 expansion and bounded RPC metadata.
+export const maxRpcBodyBytes = 32 * 1024 * 1024;
+export const maxMemoryAttachmentBase64Chars = 4 * Math.ceil(maxMemoryAttachmentBytes / 3);
+
 export const memoryAttachmentInputSchema = z.object({
   mimeType: z.enum(['image/png', 'image/jpeg', 'text/plain']),
-  data: z.string().min(1).max(28 * 1024 * 1024),
+  data: z.string().min(1).max(maxMemoryAttachmentBase64Chars),
 }).strict();
 const requests = {
   'snapshot.get': emptySchema,

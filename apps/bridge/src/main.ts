@@ -26,6 +26,7 @@ const app = await createBridge({
   transport,
   runtime,
   mode: process.env.TRANSPORT ?? 'http',
+  development: process.argv.includes('--development'),
   staticRoot: existsSync(staticRoot) ? staticRoot : undefined,
   logger: true,
 });

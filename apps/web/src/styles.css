@@ -784,6 +784,22 @@ textarea::placeholder {
   overflow-wrap: anywhere;
   flex: 1;
 }
+.memory-summary {
+  font-size: 0.875rem;
+  margin-top: 12px;
+}
+.memory-summary summary {
+  cursor: pointer;
+}
+.memory-summary p {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.memory-attachment {
+  align-self: flex-start;
+  margin-top: 12px;
+}
 .memory-card.compact {
   min-height: 220px;
 }

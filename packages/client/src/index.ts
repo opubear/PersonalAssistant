@@ -40,9 +40,23 @@ export class HttpTransport implements Transport {
       signal: AbortSignal.timeout(110_000),
       redirect: 'error',
     });
-    const payload = await response.json();
-    if (!response.ok && !rpcReplySchema.safeParse(payload).success)
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      throw new AppError(
+        'TRANSPORT_ERROR',
+        `服务未返回 JSON（HTTP ${response.status}），请检查服务器或网关是否可用`,
+        response.ok ? 502 : response.status,
+      );
+    }
+    if (!response.ok) {
+      const reply = rpcReplySchema.safeParse(payload);
+      if (reply.success && !reply.data.ok)
+        throw new AppError(reply.data.error.code, reply.data.error.message, response.status);
       throw new AppError('TRANSPORT_ERROR', `请求失败（HTTP ${response.status}）`, response.status);
+    }
     return payload;
   }
 }

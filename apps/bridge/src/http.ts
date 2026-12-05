@@ -1,6 +1,6 @@
 import Fastify from 'fastify';
 import staticFiles from '@fastify/static';
-import { AppError, parseRpcRequest } from '@qiyi/contracts';
+import { AppError, maxRpcBodyBytes, parseRpcRequest } from '@qiyi/contracts';
 import type { Transport } from '@qiyi/client';
 import type { AdapterRuntime } from '@qiyi/adapters/node';
 import { installErrors } from '@qiyi/http-support';
@@ -11,32 +11,40 @@ type BridgeOptions = {
   runtime: AdapterRuntime;
   mode: string;
   staticRoot?: string;
+  development?: boolean;
   logger?: boolean;
 };
 
 export async function createBridge(options: BridgeOptions) {
   const app = Fastify({
     logger: options.logger ?? false,
-    bodyLimit: 4 * 1024 * 1024,
+    bodyLimit: maxRpcBodyBytes,
     requestTimeout: 120_000,
   });
   installErrors(app);
   const hosts = new Set([`127.0.0.1:${options.port}`, `localhost:${options.port}`]);
-  const origins = new Set(
-    [...hosts]
-      .map((host) => `http://${host}`)
-      .concat(['http://127.0.0.1:5173', 'http://localhost:5173']),
-  );
+  const origins = new Set([...hosts].map((host) => `http://${host}`));
+  if (options.development) {
+    origins.add('http://127.0.0.1:5173');
+    origins.add('http://localhost:5173');
+  }
   app.addHook('onRequest', async (request, reply) => {
-    if (!hosts.has(request.headers.host ?? ''))
+    if (!hosts.has(request.headers.host?.toLowerCase() ?? ''))
       throw new AppError('INVALID_HOST', '只允许本机访问', 403);
-    if (request.headers.origin && !origins.has(request.headers.origin))
+    const origin = request.headers.origin;
+    if (origin !== undefined && !origins.has(origin.toLowerCase()))
       throw new AppError('INVALID_ORIGIN', '不允许跨站访问本机桥接服务', 403);
-    if (
-      request.method === 'POST' &&
-      !request.headers['content-type']?.startsWith('application/json')
-    )
-      throw new AppError('INVALID_CONTENT_TYPE', '请使用 application/json', 415);
+    if (request.method === 'POST') {
+      const contentType = request.headers['content-type'] ?? '';
+      const separator = contentType.indexOf(';');
+      const type = (separator === -1 ? contentType : contentType.slice(0, separator))
+        .trim()
+        .toLowerCase();
+      if (type !== 'application/json')
+        throw new AppError('INVALID_CONTENT_TYPE', '请使用 application/json', 415);
+      request.headers['content-type'] =
+        'application/json' + (separator === -1 ? '' : contentType.slice(separator));
+    }
     reply.header('X-Content-Type-Options', 'nosniff').header('Referrer-Policy', 'no-referrer');
     reply.header(
       'Content-Security-Policy',

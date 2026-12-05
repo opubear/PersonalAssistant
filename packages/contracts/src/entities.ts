@@ -65,6 +65,8 @@ export const memoryInputSchema = z
   })
   .strict();
 export type MemoryInput = z.infer<typeof memoryInputSchema>;
+export const maxMemoryAttachmentBytes = 20 * 1024 * 1024;
+
 export const memorySchema = memoryInputSchema
   .extend({
     ...recordFields,
@@ -77,7 +79,7 @@ export const memorySchema = memoryInputSchema
     attachment: z.object({
       id: z.string().regex(/^[a-f0-9]{64}$/),
       mimeType: z.enum(['image/png', 'image/jpeg', 'text/plain']),
-      size: z.number().int().positive().max(20 * 1024 * 1024),
+      size: z.number().int().positive().max(maxMemoryAttachmentBytes),
     }).optional(),
   })
   .strip();
