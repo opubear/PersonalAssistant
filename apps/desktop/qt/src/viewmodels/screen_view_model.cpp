@@ -4,7 +4,9 @@
 ScreenViewModel::ScreenViewModel(BackendGateway &backend, QObject *parent) : QObject(parent), backend_(backend) {
     connect(&backend, &BackendGateway::connected, this, [this](const QJsonObject &initial) {
         connected_ = true;
-        update(initial.value("screen").toObject());
+        const auto screen = initial.value("screen").toObject();
+        supported_ = screen.value("supported").toBool(true);
+        update(screen);
     });
     connect(&backend, &BackendGateway::disconnected, this, [this](const QString &reason) {
         connected_ = false;
@@ -12,7 +14,17 @@ ScreenViewModel::ScreenViewModel(BackendGateway &backend, QObject *parent) : QOb
         update({{"state", "stopped"}, {"reason", reason}});
     });
     connect(&backend, &BackendGateway::eventReceived, this, [this](const QString &name, const QJsonObject &data) {
-        if (name == "screenState") update(data);
+        if (name == "screenState" && connected_) {
+            const auto state = data.value("state").toString();
+            if (!stateBeforeStop_.isEmpty() && (state == "sharing" || state == "starting")) {
+                stateBeforeStop_ = data;
+                return;
+            }
+            update(data);
+        }
+        if (name == "screenProgress" && data.value("sessionId").toString() == id_ &&
+            state_ == "sharing" && asking())
+            emit progress(data.value("text").toString());
         if (name == "screenFrame" && data.value("sessionId").toString() == id_ &&
             (state_ == "starting" || state_ == "sharing"))
             emit frame(data);
@@ -21,41 +33,72 @@ ScreenViewModel::ScreenViewModel(BackendGateway &backend, QObject *parent) : QOb
             voiceAsking_ = phase == "asking";
             detail_ = data.value("message").toString();
             if (voiceAsking_) emit message("你 · 语音", data.value("question").toString());
-            else if (phase == "answered") showAnswer(data);
+            else {
+                emit progress({});
+                if (phase == "answered") showAnswer(data);
+            }
             emit changed();
         }
     });
 }
 
 void ScreenViewModel::update(const QJsonObject &status) {
-    id_ = status.value("id").toString();
-    state_ = status.value("state").toString("stopped");
+    const auto id = status.value("id").toString();
+    const auto state = status.value("state").toString("stopped");
+    if ((id_ != id && state_ == "sharing") || (state == "stopped" && state_ != state))
+        ++revision_;
+    if (id_ != id || state == "stopped" || state == "stopping") {
+        asking_ = voiceAsking_ = false;
+        emit progress({});
+    }
+    id_ = id;
+    state_ = state;
     detail_ = status.value("reason").toString();
-    if (state_ == "stopped") { asking_ = false; voiceAsking_ = false; }
+    if (state_ == "sharing") resetContextOnStop_ = true;
+    if (state_ == "stopped") {
+        stateBeforeStop_ = {};
+        if (resetContextOnStop_) emit sessionEnded();
+        resetContextOnStop_ = false;
+    }
     emit changed();
 }
 
 void ScreenViewModel::start(int intervalMs, const QString &comparison, const QString &context) {
-    if (!connected_ || state_ != "stopped") return;
+    if (!connected_ || !supported_ || state_ != "stopped") return;
     const auto revision = ++revision_;
     detail_.clear();
     state_ = "starting";
     emit newSession();
     emit changed();
     backend_.request("screen/start", {{"intervalMs", intervalMs}, {"comparison", comparison}, {"context", context}},
-                     [this, revision](const QJsonValue &, const QString &error) {
-        if (revision == revision_ && !error.isEmpty() && state_ != "stopping")
+                     [this, revision](const QJsonValue &value, const QString &error) {
+        if (revision != revision_ || state_ != "starting") return;
+        if (!error.isEmpty())
             update({{"state", "stopped"}, {"reason", error}});
+        else if (value.toObject().contains("state")) update(value.toObject());
     });
 }
 
 void ScreenViewModel::stop() {
     if (!connected_ || (state_ != "starting" && state_ != "sharing")) return;
-    ++revision_;
+    const auto revision = ++revision_;
+    stateBeforeStop_ = {{"id", id_}, {"state", state_}};
+    const auto previousReset = resetContextOnStop_;
+    resetContextOnStop_ = true;
+    asking_ = voiceAsking_ = false;
+    emit progress({});
     state_ = "stopping";
     emit changed();
-    backend_.request("screen/stop", {}, [this](const QJsonValue &, const QString &error) {
-        if (!error.isEmpty()) { detail_ = error; emit changed(); }
+    backend_.request("screen/stop", {}, [this, revision, previousReset](const QJsonValue &, const QString &error) {
+        if (revision != revision_ || state_ != "stopping") return;
+        if (error.isEmpty()) update({{"state", "stopped"}});
+        else {
+            resetContextOnStop_ = previousReset;
+            auto restored = stateBeforeStop_;
+            stateBeforeStop_ = {};
+            restored.insert("reason", error);
+            update(restored);
+        }
     });
 }
 
@@ -67,9 +110,10 @@ void ScreenViewModel::ask(const QString &text) {
     emit message("你", text);
     emit changed();
     backend_.request("screen/ask", {{"text", text}, {"sessionId", id_}},
-                     [this, revision, text](const QJsonValue &value, const QString &error) {
-        if (revision != revision_ || state_ != "sharing") return;
+                     [this, revision, sessionId = id_, text](const QJsonValue &value, const QString &error) {
+        if (revision != revision_ || id_ != sessionId || state_ != "sharing") return;
         asking_ = false;
+        emit progress({});
         if (error.isEmpty()) {
             emit accepted(text);
             showAnswer(value.toObject());

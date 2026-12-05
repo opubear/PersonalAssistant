@@ -70,6 +70,27 @@ QString DesktopViewModel::stageTitle(const QString &stage) {
 bool DesktopViewModel::analysisBusy(const QString &stage) {
     return QStringList{"queued", "starting", "analyzing", "waiting_input", "saving"}.contains(stage);
 }
+QString DesktopViewModel::voiceReplyHint(const QJsonObject &voice) {
+    const auto progress = voice.value("progress").toString();
+    QString hint;
+    if (progress == "replyAudioReceived") hint = "已收到回复音频";
+    else if (progress == "replyTranscribed") hint = "已收到回复转写";
+    else if (progress == "inputRecognized") hint = "已收到你的语音转写";
+    else if (progress == "audioSubmitted")
+        hint = voice.value("continuousInput").toBool() ? "正在收音，等待转写" : "已提交语音，等待回复";
+    if (progress == "replyAudioReceived") {
+        const auto replyAudio = voice.value("replyAudio").toObject();
+        if (!replyAudio.isEmpty())
+            hint += QString(" · %1 秒 · 峰值 %2 dBFS")
+                        .arg(replyAudio.value("durationMs").toDouble() / 1000, 0, 'f', 2)
+                        .arg(replyAudio.value("peakDbfs").toInt());
+    }
+    if (voice.value("outputSilenced").toBool()) {
+        if (!hint.isEmpty()) hint += " · ";
+        hint += "输出音量为 0 或已静音，请在通话时调整系统输出音量";
+    }
+    return hint;
+}
 bool DesktopViewModel::matches(const QJsonObject &record) const {
     return (record.value("summary").toString() + record.value("source").toString())
         .contains(query_.trimmed(), Qt::CaseInsensitive);
@@ -135,12 +156,18 @@ void DesktopViewModel::connectBackend() {
     backend_.start(executable_, directory_, hotkey_, arguments_);
 }
 void DesktopViewModel::initialize(const QJsonObject &initial) {
+    if (state_.closing) return;
     state_.ready = true;
     state_.connection = "后端已连接";
     state_.agent = "stopped";
     state_.hasAssistant = initial.contains("assistant");
     state_.assistant = initial.value("assistant").toObject();
     state_.configuration = initial.value("configuration").toObject();
+    state_.readerDefaults = initial.value("readerDefaults").toObject();
+    state_.agentProviders.clear();
+    for (const auto &provider : initial.value("agentProviders").toArray()) {
+        if (provider.isString()) state_.agentProviders.append(provider.toString());
+    }
     state_.permissions = initial.value("permissions").toObject();
     state_.voice = initial.value("voice").toObject();
     directory_ = initial.value("directory").toString(directory_);
@@ -161,6 +188,7 @@ void DesktopViewModel::disconnect(const QString &reason) {
     state_.voice = {};
     state_.agent = "stopped";
     state_.progress.clear();
+    finishCapture();
     const auto ids = interactions_;
     interactions_.clear();
     for (const auto &id : ids)
@@ -347,7 +375,7 @@ void DesktopViewModel::summarizeSelected() {
                      });
 }
 void DesktopViewModel::startAgent(const QJsonObject &draft) {
-    if (!state_.ready || state_.starting || state_.asking)
+    if (!state_.ready || state_.closing || state_.starting || state_.asking || state_.agent == "stopping")
         return;
     QString error;
     const auto config = configuration(draft, error);
@@ -355,28 +383,39 @@ void DesktopViewModel::startAgent(const QJsonObject &draft) {
         emit failure(error);
         return;
     }
-    ++sessionRevision_;
+    const auto revision = ++sessionRevision_;
+    const auto eventRevision = agentEventRevision_;
     state_.starting = true;
     state_.agent = "starting";
     emit stateChanged();
-    backend_.request("agent/start", {{"configuration", config}}, [this](const QJsonValue &, const QString &error) {
+    backend_.request("agent/start", {{"configuration", config}}, [this, revision, eventRevision](const QJsonValue &, const QString &error) {
+        if (revision != sessionRevision_ || !state_.ready || state_.closing) return;
         state_.starting = false;
-        state_.agent = error.isEmpty() ? "ready" : "stopped";
+        if (eventRevision == agentEventRevision_ || state_.agent == "starting")
+            state_.agent = error.isEmpty() ? "ready" : "stopped";
         emit stateChanged();
         if (!error.isEmpty())
             emit failure(error);
-        else
+        else if (state_.agent == "ready")
             emit message("会话", "Agent 已就绪。提问时会查阅概述，并按需核对原件。");
     });
 }
 void DesktopViewModel::stopAgent() {
-    if (!state_.ready)
+    if (!state_.ready || state_.closing || state_.agent == "stopping")
         return;
-    ++sessionRevision_;
+    const auto revision = ++sessionRevision_;
+    const auto previous = state_.agent;
+    const auto eventRevision = agentEventRevision_;
     state_.asking = false;
+    state_.starting = false;
+    state_.agent = "stopping";
     state_.progress.clear();
     emit stateChanged();
-    backend_.request("agent/stop", {}, [this](const QJsonValue &, const QString &error) {
+    backend_.request("agent/stop", {}, [this, revision, previous, eventRevision](const QJsonValue &, const QString &error) {
+        if (revision != sessionRevision_ || !state_.ready || state_.closing) return;
+        if (eventRevision == agentEventRevision_ || state_.agent == "stopping")
+            state_.agent = error.isEmpty() ? "stopped" : previous;
+        emit stateChanged();
         if (!error.isEmpty())
             emit failure(error);
     });
@@ -390,6 +429,8 @@ void DesktopViewModel::toggleVoice(const QString &screenSessionId) {
         return;
     const bool start = state == "stopped";
     const auto revision = ++voiceRevision_;
+    const auto eventRevision = voiceEventRevision_;
+    const auto previous = state_.voice;
     const QString pendingState = start ? "starting" : "stopping";
     state_.voice.insert("state", pendingState);
     if (start && !screenSessionId.isEmpty())
@@ -401,16 +442,13 @@ void DesktopViewModel::toggleVoice(const QString &screenSessionId) {
     else if (start && !selectedId_.isEmpty())
         params.insert("selectedId", selectedId_);
     backend_.request(start ? "voice/start" : "voice/stop", params,
-                     [this, revision, pendingState](const QJsonValue &value, const QString &error) {
+                     [this, revision, eventRevision, previous, pendingState](const QJsonValue &value, const QString &error) {
                          if (revision != voiceRevision_ || !state_.ready || state_.closing)
                              return;
+                         if (eventRevision == voiceEventRevision_ || state_.voice.value("state").toString() == pendingState)
+                             state_.voice = error.isEmpty() ? value.toObject() : previous;
                          if (!error.isEmpty()) {
-                             state_.voice.insert("state", "stopped");
-                             state_.voice.remove("screenSessionId");
                              emit failure(error);
-                         } else if (state_.voice.value("state").toString() == pendingState) {
-                             // The service can publish a newer state before the command reply is forwarded.
-                             state_.voice = value.toObject();
                          }
                          emit stateChanged();
                      });
@@ -467,23 +505,30 @@ void DesktopViewModel::requestPermissions(const QString &kind) {
                      });
 }
 void DesktopViewModel::capture() {
-    if (!state_.ready || state_.capturing || !state_.permissions.value("captureSupported").toBool())
+    if (!state_.ready || state_.closing || state_.capturing || !state_.permissions.value("captureSupported").toBool())
         return;
+    const auto revision = ++captureRevision_;
     state_.capturing = true;
     emit stateChanged();
     emit captureVisibilityChanged(false);
     const auto delay = state_.permissions.value("captureMode").toString() == "interactive" ? 150 : 3000;
-    QTimer::singleShot(delay, this, [this] {
-        if (state_.closing)
+    QTimer::singleShot(delay, this, [this, revision] {
+        if (revision != captureRevision_ || !state_.ready || state_.closing)
             return;
-        backend_.request("capture", {}, [this](const QJsonValue &, const QString &error) {
-            state_.capturing = false;
+        backend_.request("capture", {}, [this, revision](const QJsonValue &, const QString &error) {
+            if (revision != captureRevision_) return;
+            finishCapture();
             emit stateChanged();
-            emit captureVisibilityChanged(true);
             if (!error.isEmpty())
                 emit failure(error);
         });
     });
+}
+void DesktopViewModel::finishCapture() {
+    ++captureRevision_;
+    if (!state_.capturing) return;
+    state_.capturing = false;
+    emit captureVisibilityChanged(true);
 }
 void DesktopViewModel::prepareMemory() {
     if (!state_.ready || selectedId_.isEmpty())
@@ -509,6 +554,7 @@ void DesktopViewModel::shutdown() {
         return;
     state_.closing = true;
     ++sessionRevision_;
+    finishCapture();
     emit stateChanged();
     backend_.shutdown();
 }
@@ -527,9 +573,11 @@ void DesktopViewModel::handleEvent(const QString &name, const QJsonObject &data)
         state_.readerProblem = data.value("message").toString();
     else if (name == "permissionsChanged")
         state_.permissions = data;
-    else if (name == "agentState")
+    else if (name == "agentState") {
+        ++agentEventRevision_;
         state_.agent = data.value("state").toString();
-    else if (name == "voiceState") {
+    } else if (name == "voiceState") {
+        ++voiceEventRevision_;
         state_.voice = data;
         if ((data.value("state").toString() == "stopped" || data.value("state").toString() == "waiting") && !state_.asking)
             state_.progress.clear();

@@ -7,6 +7,7 @@
 #include <QButtonGroup>
 #include <QTabBar>
 #include <QAction>
+#include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDesktopServices>
@@ -18,7 +19,6 @@
 #include <QFrame>
 #include <QGroupBox>
 #include <QHeaderView>
-#include <QImageReader>
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
@@ -37,6 +37,8 @@
 #include <QSystemTrayIcon>
 #include <QTabWidget>
 #include <QTextBrowser>
+#include <QTextBlock>
+#include <QTextCursor>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QUrl>
@@ -65,7 +67,7 @@ class LibraryItemDelegate final : public QStyledItemDelegate {
         QStyleOptionViewItem background(option);
         initStyleOption(&background, index);
         background.text.clear();
-        const auto *style = option.widget->style();
+        const auto *style = option.widget ? option.widget->style() : QApplication::style();
         style->drawControl(QStyle::CE_ItemViewItem, &background, painter, option.widget);
         painter->save();
         const auto rect = option.rect.adjusted(7, 10, -9, -9);
@@ -117,7 +119,10 @@ MainWindow::MainWindow(QString backend, QString directory, bool hotkey, QWidget 
     connect(&viewModel_, &DesktopViewModel::interactionRequested, this, &MainWindow::showInteraction);
     connect(&viewModel_, &DesktopViewModel::interactionCancelled, this, &MainWindow::cancelInteraction);
     connect(&viewModel_, &DesktopViewModel::captureVisibilityChanged, this,
-            [this](bool visible) { setVisible(visible); });
+            [this, wasVisible = false](bool visible) mutable {
+                if (!visible) { wasVisible = isVisible(); hide(); }
+                else if (wasVisible) show();
+            });
     connect(&viewModel_, &DesktopViewModel::stopped, this, [this] {
         if (viewModel_.state().closing)
             close();
@@ -240,6 +245,7 @@ void MainWindow::buildInterface() {
     rail->addWidget(privacy);
     auto *settings = new QPushButton("偏好与设置");
     settings->setObjectName("settingsToggle");
+    settingsToggle_ = settings;
     settings->setProperty("quiet", true);
     settings->setCheckable(true);
     rail->addWidget(settings);
@@ -286,6 +292,7 @@ void MainWindow::buildInterface() {
     workspaceTabs_->addTab(memories_, "个人记忆");
     auto *screenPanel = new ScreenPanel(screenModel_, viewModel_);
     workspaceTabs_->addTab(screenPanel, "屏幕协作");
+    connect(workspaceTabs_, &QTabWidget::currentChanged, this, &MainWindow::updateAnalysisStatus);
     connect(screenNav, &QPushButton::clicked, this, [this, screenPanel] { workspaceTabs_->setCurrentWidget(screenPanel); });
     connect(&screenModel_, &ScreenViewModel::changed, this, [this, screenNav] {
         screenNav->setText(screenModel_.state() == "sharing" ? "●   屏幕共享中" : "▣   屏幕协作");
@@ -465,6 +472,7 @@ QWidget *MainWindow::makeConversation() {
     transcript_->setObjectName("transcript");
     transcript_->setOpenLinks(false);
     transcript_->setOpenExternalLinks(false);
+    transcript_->document()->setMaximumBlockCount(1500);
     transcript_->document()->setDefaultStyleSheet(
         "p { line-height: 155%; margin-top: 7px; margin-bottom: 16px; } hr { color: palette(mid); }");
     conversationStack_->addWidget(transcript_);
@@ -478,10 +486,11 @@ QWidget *MainWindow::makeConversation() {
     analysisStatus_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     analysisStatus_->hide();
     detailLayout->addWidget(analysisStatus_);
-    auto *analysisTimer = new QTimer(this);
-    analysisTimer->setInterval(1000);
-    connect(analysisTimer, &QTimer::timeout, this, &MainWindow::updateAnalysisStatus);
-    analysisTimer->start();
+    analysisTimer_ = new QTimer(this);
+    analysisTimer_->setObjectName("analysisTimer");
+    analysisTimer_->setInterval(1000);
+    connect(analysisTimer_, &QTimer::timeout, this, &MainWindow::updateAnalysisStatus);
+    connect(tabs_, &QTabWidget::currentChanged, this, &MainWindow::updateAnalysisStatus);
     summary_ = wrapped("选择左侧资料，查看概述和原始内容。");
     summary_->setObjectName("sourceSummary");
     summary_->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -622,7 +631,7 @@ QWidget *MainWindow::makeSettings() {
     readerExecutable_->setObjectName("readerExecutable");
     readerArguments_ = new QLineEdit(DesktopViewModel::defaultArguments("codex"));
     readerArguments_->setObjectName("readerArguments");
-    readerModel_ = new QLineEdit("gpt-6-luna");
+    readerModel_ = new QLineEdit;
     readerModel_->setObjectName("readerModel");
     readerModel_->setPlaceholderText("留空使用默认模型");
     readerEffort_ = new QComboBox;
@@ -638,9 +647,12 @@ QWidget *MainWindow::makeSettings() {
         readerExecutable_->setText(api ? QString{} : name);
         readerArguments_->setText(DesktopViewModel::defaultArguments(name));
         readerModel_->setEnabled(name == "codex" || api);
-        readerModel_->setText(name == "codex" ? "gpt-6-luna" : "");
+        readerModel_->clear();
         if (name == "codex") {
-            readerEffort_->setCurrentIndex(readerEffort_->findData("medium"));
+            const auto defaults = viewModel_.state().readerDefaults;
+            readerModel_->setText(defaults.value("model").toString());
+            const int effort = readerEffort_->findData(defaults.value("reasoningEffort").toString("medium"));
+            if (effort >= 0) readerEffort_->setCurrentIndex(effort);
         }
         readerEffort_->setEnabled(name == "codex");
     });
@@ -649,7 +661,7 @@ QWidget *MainWindow::makeSettings() {
     readerForm->addRow("启动参数（JSON 数组）", readerArguments_);
     readerForm->addRow("读图模型", readerModel_);
     readerForm->addRow("思考深度（Codex）", readerEffort_);
-    auto *readerNote = wrapped("默认使用 Codex Luna，中等思考强度。截图或导入后自动生成概述，无需先保存设置或启动 "
+    auto *readerNote = wrapped("截图或导入后自动生成概述，无需先保存设置或启动 "
                                "Agent。工具不可用时可在这里修改。");
     readerNote->setProperty("role", "muted");
     readerForm->addRow(readerNote);
@@ -740,6 +752,14 @@ void MainWindow::initialize() {
         memories_->initialize(state.assistant);
     const auto config = state.configuration;
     const QSignalBlocker blocker(provider_);
+    if (!state.agentProviders.isEmpty()) {
+        const QSignalBlocker readerBlocker(readerProvider_);
+        readerProvider_->clear();
+        readerProvider_->addItems(state.agentProviders);
+        provider_->clear();
+        provider_->addItems(state.agentProviders);
+        renderReaderSettings();
+    }
     provider_->setCurrentText(config.value("provider").toString("codex"));
     executable_->setText(config.value("executable").toString("codex"));
     arguments_->setText(
@@ -760,13 +780,14 @@ void MainWindow::renderState() {
     saveReader_->setEnabled(state.ready && !state.readerSaving);
     agentStatus_->setText(state.agent == "ready"      ? "Agent 已就绪"
                           : state.agent == "starting" ? "正在启动 Agent…"
+                          : state.agent == "stopping" ? "正在停止 Agent…"
                                                       : "Agent 已停止");
     QiyiUi::setStatusTone(agentStatus_, state.agent == "ready"      ? "success"
                                         : state.agent == "starting" ? "warning"
                                                                     : "neutral");
     start_->setText(state.agent == "ready" ? "新建会话" : state.starting ? "正在启动…" : "启动 Agent");
-    start_->setEnabled(state.ready && !state.starting && !state.asking && state.agent != "starting");
-    stop_->setEnabled(state.ready && state.agent != "stopped");
+    start_->setEnabled(state.ready && !state.starting && !state.asking && state.agent != "starting" && state.agent != "stopping");
+    stop_->setEnabled(state.ready && state.agent != "stopped" && state.agent != "stopping");
     stop_->setVisible(state.agent != "stopped");
     const auto voiceState = state.voice.value("state").toString("stopped");
     const bool voiceActive = voiceState != "stopped";
@@ -776,20 +797,8 @@ void MainWindow::renderState() {
     voice_->setVisible(voiceSupported);
     voiceConnection_->setVisible(voiceSupported);
     const auto cloudState = state.voice.value("cloudState").toString(voiceState == "listening" ? "active" : "disconnect");
-    const auto voiceProgress = state.voice.value("progress").toString();
-    QString voiceHint = voiceProgress == "replyAudioReceived" ? "已收到回复音频"
-                        : voiceProgress == "replyTranscribed" ? "已收到回复转写"
-                        : voiceProgress == "inputRecognized" ? "已收到你的语音转写"
-                        : voiceProgress == "audioSubmitted" ? "已提交语音，等待云端"
-                                                           : "等待人声";
-    const auto replyAudio = state.voice.value("replyAudio").toObject();
-    if (voiceProgress == "replyAudioReceived" && state.voice.value("outputSilenced").toBool()) {
-        voiceHint += " · 输出音量为 0 或已静音，请在通话时调整系统输出音量";
-    } else if (voiceProgress == "replyAudioReceived" && !replyAudio.isEmpty()) {
-        voiceHint += QString(" · %1 秒 · 峰值 %2 dBFS")
-                         .arg(replyAudio.value("durationMs").toDouble() / 1000, 0, 'f', 2)
-                         .arg(replyAudio.value("peakDbfs").toInt());
-    }
+    const auto replyHint = DesktopViewModel::voiceReplyHint(state.voice);
+    const auto voiceHint = replyHint.isEmpty() ? QString("等待人声") : replyHint;
     voiceConnection_->setText(cloudState == "active" ? "Active" : cloudState == "standby" ? "Standby" : "Disconnect");
     QiyiUi::setStatusTone(voiceConnection_, cloudState == "active" ? "success" : cloudState == "standby" ? "warning" : "neutral");
     voice_->setEnabled(state.ready && !state.closing && !state.asking && !screenVoice && voiceState != "stopping");
@@ -821,7 +830,7 @@ void MainWindow::renderState() {
         readerProblem_->setText("自动读图未能完成：" + state.readerProblem +
                                 "\n检查启动程序、模型和登录状态。保存设置后会自动重试本次失败的资料。");
         if (presentedReaderProblem_ != state.readerProblem)
-            findChild<QPushButton *>("settingsToggle")->setChecked(true);
+            settingsToggle_->setChecked(true);
     }
     presentedReaderProblem_ = state.readerProblem;
     showPermissions(state.permissions);
@@ -863,6 +872,7 @@ void MainWindow::showSelected() {
         tabs_->setCurrentIndex(1);
 }
 void MainWindow::renderContent() {
+    const auto revision = ++imageRevision_;
     const auto result = viewModel_.content(), item = result.value("item").toObject();
     content_->clear();
     image_->clearPreview();
@@ -876,20 +886,22 @@ void MainWindow::renderContent() {
                           ? viewModel_.selectedId().isEmpty() ? "选择资料，查看概述和原件。" : "正在读取资料…"
                           : "资料概述\n" + item.value("summary").toString("概述生成后将显示在这里。"));
     if (isImage) {
-        QImageReader reader(result.value("path").toString());
-        reader.setAutoTransform(true);
-        if (reader.size().isValid())
-            reader.setScaledSize(reader.size().scaled(1440, 840, Qt::KeepAspectRatio));
-        const auto image = reader.read();
-        if (image.isNull())
-            image_->setText("无法预览图片：" + reader.errorString());
-        else
-            image_->setPreview(QPixmap::fromImage(image));
+        loadPreviewImage(this, result.value("path").toString(), {}, {1440, 840},
+                         [this, revision](const QImage &image, const QString &error) {
+                             if (revision != imageRevision_) return;
+                             if (image.isNull()) image_->setText("无法预览图片：" + error);
+                             else image_->setPreview(QPixmap::fromImage(image));
+                         });
     } else
         content_->setPlainText(result.value("text").toString());
     updateAnalysisStatus();
 }
 void MainWindow::updateAnalysisStatus() {
+    const auto stage = DesktopViewModel::stage(viewModel_.selectedRecord());
+    const bool showTime = tabs_->isVisible() && !isMinimized() && tabs_->currentIndex() == 1 &&
+                          !viewModel_.content().isEmpty() && DesktopViewModel::analysisBusy(stage);
+    if (showTime && !analysisTimer_->isActive()) analysisTimer_->start();
+    else if (!showTime && analysisTimer_->isActive()) analysisTimer_->stop();
     analysisStatus_->setVisible(!viewModel_.selectedId().isEmpty());
     if (!viewModel_.selectedId().isEmpty() && viewModel_.content().isEmpty()) {
         analysisStatus_->setText("正在读取分析状态…");
@@ -897,7 +909,6 @@ void MainWindow::updateAnalysisStatus() {
         return;
     }
     analysisStatus_->setText(viewModel_.analysisDescription());
-    const auto stage = DesktopViewModel::stage(viewModel_.selectedRecord());
     QiyiUi::setStatusTone(analysisStatus_, stage == "completed" ? "success"
                                            : stage == "failed" || stage == "interrupted" || stage == "waiting_input"
                                                ? "warning"
@@ -940,9 +951,12 @@ void MainWindow::renderReaderSettings() {
     const bool api = DesktopViewModel::usesApi(readerProvider_->currentText());
     readerExecutable_->setEnabled(!api);
     readerArguments_->setEnabled(!api);
-    readerModel_->setText(config.value("model").toString(readerProvider_->currentText() == "codex" ? "gpt-6-luna" : ""));
+    const auto readerDefaultModel = readerProvider_->currentText() == "codex"
+        ? viewModel_.state().readerDefaults.value("model").toString() : QString{};
+    readerModel_->setText(config.value("model").toString(readerDefaultModel));
     readerModel_->setEnabled(readerProvider_->currentText() == "codex" || api);
-    const auto effort = config.value("reasoningEffort").toString("medium");
+    const auto effort = config.value("reasoningEffort").toString(
+        viewModel_.state().readerDefaults.value("reasoningEffort").toString("medium"));
     if (readerEffort_->findData(effort) < 0)
         readerEffort_->addItem(effort, effort);
     readerEffort_->setCurrentIndex(readerEffort_->findData(effort));
@@ -985,8 +999,17 @@ void MainWindow::showPermissions(const QJsonObject &permissions) {
 void MainWindow::appendMessage(const QString &heading, const QString &text) {
     // Render model and source text as text, never executable HTML or remote resources.
     conversationStack_->setCurrentWidget(transcript_);
+    const qsizetype displayLimit = 128 * 1024;
+    const auto preview = text.size() <= displayLimit ? text : text.left(displayLimit) + "\n…";
     transcript_->append("<p><b>" + heading.toHtmlEscaped() + "</b></p><p>" +
-                        text.toHtmlEscaped().replace('\n', "<br>") + "</p><hr>");
+                        preview.toHtmlEscaped().replace('\n', "<br>") + "</p><hr>");
+    auto *document = transcript_->document();
+    const int overflow = document->characterCount() - 512 * 1024;
+    if (overflow > 0) {
+        QTextCursor oldest(document->findBlock(overflow).next());
+        oldest.movePosition(QTextCursor::Start, QTextCursor::KeepAnchor);
+        oldest.removeSelectedText();
+    }
 }
 
 void MainWindow::showFailure(const QString &message) {
@@ -1075,4 +1098,11 @@ void MainWindow::resizeEvent(QResizeEvent *event) {
     QMainWindow::resizeEvent(event);
     if (libraryPanel_ && settingsPanel_)
         libraryPanel_->setVisible(settingsPanel_->isHidden() || width() >= 1320);
+}
+
+bool MainWindow::event(QEvent *event) {
+    if ((event->type() == QEvent::Show || event->type() == QEvent::Hide ||
+         event->type() == QEvent::WindowStateChange) && analysisTimer_)
+        updateAnalysisStatus();
+    return QMainWindow::event(event);
 }

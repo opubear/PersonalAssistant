@@ -16,7 +16,7 @@ npm ci
 ./start-desktop.command
 ```
 
-两端需要 Node.js 24 或项目支持的更新版本、Qt 6 Widgets、CMake 与 C++17 编译器。只有 macOS 额外需要 Swift 6 或更新版本；Linux 构建和运行都不需要 Swift。macOS 打包包含 Qt 库、原生 Swift helper 和共用 Node 服务；Node.js 使用本机安装。请将 `Qiyi.app` 留在 `personal-assistant` 目录，默认数据位于该目录内的 `data/`。修改源码后重新构建，临时产物统一位于 `.local/`。
+两端需要 Node.js 24 或项目支持的更新版本、Qt 6 Widgets 和 Concurrent、CMake 与 C++17 编译器。只有 macOS 额外需要 Swift 6 或更新版本；Linux 构建和运行都不需要 Swift。macOS 打包包含 Qt 库、原生 Swift helper 和共用 Node 服务；Node.js 使用本机安装。请将 `Qiyi.app` 留在 `personal-assistant` 目录，默认数据位于该目录内的 `data/`。修改源码后重新构建，临时产物统一位于 `.local/`。
 
 Linux 运行 `build-desktop.sh`、`start-desktop.sh`。除上述工具外，还需 Qt DBus 与 X11/XComposite 开发库；Ubuntu 可安装 `qt6-base-dev libx11-dev libxcomposite-dev libxext-dev cmake g++ dbus-x11`。X11 支持聚焦窗口截图和 Ctrl + Alt + S，要求桌面合成器提供窗口独立内容；Wayland 在 Screenshot portal 支持活动窗口目标时默认直接截图，无需选择窗口或区域，旧接口保留系统选择器并显示原因。全局快捷键通过 GlobalShortcuts portal 注册，实际按键由系统确认。缺少 portal 后端或未绑定快捷键时，界面显示具体原因。平台接口、依赖与验证方式见 [截图组件](capture.md)。当前提供 Linux 和 macOS 桌面构建。Windows 尚无原生截图、快捷键、屏幕共享和语音适配。
 
@@ -73,6 +73,8 @@ GNOME Shell 50 的 Wayland 用户可单独安装 [GNOME 截图插件](../plugins
 协作截图独立于资料库。最近画面保存在内存，概述优先的问答从内存按需读取原图。临时读图和直接发送产生的本地附件结束后清理，服务再次启动时会清理由已退出进程留下的私有目录。启用的读图和问答模型会收到所选策略对应的内容。重新开始共享会开启新的对话。
 
 Linux 上，共享开始后点击提问框旁的「语音提问」，就可以说“帮我看看屏幕上的这段文字怎么改”。语音问题交给当前屏幕问答会话，沿用键盘提问的历史、画面概述和 MCP 原图工具。完整答复与画面编号显示在对话中，语音会播报简短结果。「停止语音」会释放麦克风，可以继续用键盘提问。结束共享也会结束这次语音。语音使用下文的 PipeWire、OpenAI API 密钥和语音策略设置。
+
+屏幕页的语音状态会显示等待回复、收到的回复音频时长和峰值，以及系统输出静音提示。交给屏幕 Agent 的问题和完整答复显示在对应问答轮次。云端直接语音回复的文字仅用于会话上下文，界面显示收到转写的状态。
 
 Wayland 使用 ScreenCast portal 和 PipeWire。需要桌面的屏幕共享 portal、系统 Python 3 的 GI/GStreamer 绑定及 GStreamer 的 `pipewiresrc`、`videoconvert`、`pngenc`。Ubuntu 对应的采集依赖包括 `python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-plugins-good`。[ScreenCast 接口](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html)
 
@@ -163,6 +165,8 @@ Linux 待播队列最多容纳 16 秒音频，在 24 kHz 单声道 PCM16 下为 
 ## 实现边界
 
 Qt 经本机 JSONL 调用 `apps/desktop/src/main.ts`，桌面后端在本机复用 `AssistantService` 管理记忆，再通过 Node 资料服务 `apps/capture/src/main.ts` 处理资料、概述与 Agent 问答。系统操作经平台接口转给 Linux Qt 辅助程序或 macOS 原生 Swift helper。它不提供任意服务器 RPC 转发；上传必须先产生内容快照再明确提交。平台服务的说明见 [截图组件](capture.md)。
+
+JSONL 版本 1 的初始化响应提供问答与读图的提供方列表、读图默认配置，以及屏幕和语音的能力。Qt 也能使用未提供这些新增配置字段的旧后端。持久问答的默认模型由所选提供方决定，Codex 临时读图默认模型由资料服务设定。Pi 和 dsh 的模型继续在各自工具中配置，具体读图能力由实现探测。
 
 新增服务器 RPC：`memories.list`、`memories.get`、`memories.upload`、`memories.attachment`。上传需要管理身份，未暴露到 MCP 写工具中。原件按 SHA-256 存储；客户端不能指定服务器文件路径。业务 JSON 导出含原件元数据，不内嵌原件字节；完整备份需要同时备份 SQLite 和 `assets/`。
 

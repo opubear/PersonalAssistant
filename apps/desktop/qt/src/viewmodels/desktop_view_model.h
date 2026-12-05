@@ -7,7 +7,8 @@ struct DesktopState {
     bool ready = false, starting = false, asking = false, saving = false, readerSaving = false;
     bool closing = false, capturing = false, hasAssistant = false, readerConfigured = false;
     QString connection = "正在连接后端…", agent = "stopped", readerStatus, readerProblem, progress;
-    QJsonObject configuration, readerConfiguration, permissions, assistant, voice;
+    QJsonObject configuration, readerConfiguration, readerDefaults, permissions, assistant, voice;
+    QStringList agentProviders;
 };
 
 class DesktopViewModel final : public QObject {
@@ -47,6 +48,7 @@ class DesktopViewModel final : public QObject {
     static QString stage(const QJsonObject &record);
     static QString stageTitle(const QString &stage);
     static bool analysisBusy(const QString &stage);
+    static QString voiceReplyHint(const QJsonObject &voice);
     static bool usesApi(const QString &provider);
     static QString defaultArguments(const QString &provider);
     static QJsonObject configuration(const QJsonObject &draft, QString &error);
@@ -76,6 +78,7 @@ class DesktopViewModel final : public QObject {
     void analysisChanged(const QJsonObject &data);
     void updateReader(const QJsonObject &reader);
     void importNextImage();
+    void finishCapture();
     bool validText(const QString &text);
     BackendGateway &backend_;
     QString executable_, directory_, selectedId_, query_;
@@ -88,4 +91,5 @@ class DesktopViewModel final : public QObject {
     QStringList pendingImages_;
     bool importingImage_ = false;
     int libraryRevision_ = 0, contentRevision_ = 0, selectionRevision_ = 0, sessionRevision_ = 0, voiceRevision_ = 0;
+    int agentEventRevision_ = 0, voiceEventRevision_ = 0, captureRevision_ = 0;
 };

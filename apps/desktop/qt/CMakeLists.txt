@@ -3,7 +3,7 @@ project(Qiyi VERSION 0.3.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
-find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Concurrent)
 
 add_library(qiyi_presentation STATIC
     src/viewmodels/screen_view_model.cpp src/viewmodels/screen_view_model.h
@@ -22,7 +22,7 @@ add_library(qiyi_qt_ui STATIC
     src/backend_client.cpp src/backend_client.h
     src/memory_panel.cpp src/memory_panel.h
     src/main_window.cpp src/main_window.h)
-target_link_libraries(qiyi_qt_ui PUBLIC Qt6::Widgets qiyi_presentation)
+target_link_libraries(qiyi_qt_ui PUBLIC Qt6::Widgets qiyi_presentation PRIVATE Qt6::Concurrent)
 target_include_directories(qiyi_qt_ui PUBLIC src)
 if(MSVC)
     target_compile_options(qiyi_qt_ui PRIVATE /W4 /utf-8)

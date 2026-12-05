@@ -36,10 +36,13 @@ class MemoryViewModel final : public QObject {
     void message(const QString &message);
 
   private:
+    void changeServer(const QString &method, const QJsonObject &params, BackendGateway::Reply reply);
     BackendGateway &backend_;
     QJsonArray local_, server_;
     QJsonObject serverSettings_, selection_;
     QString directory_;
     bool ready_ = false, selectedLocal_ = true, uploading_ = false;
+    bool configuringServer_ = false;
     int localRevision_ = 0, serverRevision_ = 0, selectionRevision_ = 0;
+    int connectionRevision_ = 0;
 };

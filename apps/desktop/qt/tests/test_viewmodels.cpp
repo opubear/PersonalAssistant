@@ -86,6 +86,107 @@ class ViewModelTests final : public QObject {
         QVERIFY(!config.contains("model"));
         QCOMPARE(config.value("reasoningEffort").toString(), "medium");
     }
+    void lateVoiceAndAgentRepliesPreserveNewerState() {
+        FakeBackend backend;
+        DesktopViewModel vm(backend, "unused", "unused", false, {});
+        backend.initialize();
+        emit backend.eventReceived("voiceState", {{"supported", true}, {"state", "listening"}, {"screenSessionId", "screen"}});
+        vm.toggleVoice("screen");
+        auto stopVoice = backend.take("voice/stop");
+        const QJsonObject resumed{{"supported", true}, {"state", "listening"}, {"screenSessionId", "screen"}};
+        emit backend.eventReceived("voiceState", resumed);
+        stopVoice.reply({}, "late stop error");
+        QCOMPARE(vm.state().voice, resumed);
+        QSignalSpy messages(&vm, &DesktopViewModel::message);
+        vm.startAgent({{"executable", "codex"}, {"arguments", R"(["app-server"])"}});
+        auto start = backend.take("agent/start");
+        vm.stopAgent();
+        emit backend.eventReceived("agentState", {{"state", "stopped"}});
+        backend.take("agent/stop").reply({}, {});
+        start.reply(QJsonObject{{"ready", true}}, {});
+        QCOMPARE(vm.state().agent, "stopped");
+        QVERIFY(!vm.state().starting);
+        QVERIFY(messages.isEmpty());
+    }
+    void captureDisconnectRestoresVisibilityAndInvalidatesTimer() {
+        FakeBackend backend;
+        DesktopViewModel vm(backend, "unused", "unused", false, {});
+        const auto permissions = QJsonObject{{"captureSupported", true}, {"captureMode", "interactive"}};
+        emit backend.connected({{"permissions", permissions}});
+        QSignalSpy visibility(&vm, &DesktopViewModel::captureVisibilityChanged);
+        vm.capture();
+        QCOMPARE(visibility.takeFirst().at(0).toBool(), false);
+        emit backend.disconnected("disconnected");
+        QVERIFY(!vm.state().capturing);
+        QCOMPARE(visibility.takeFirst().at(0).toBool(), true);
+        emit backend.connected({{"permissions", permissions}});
+        vm.capture();
+        QTest::qWait(200);
+        backend.take("capture").reply({}, {});
+        for (const auto &request : backend.pending) QVERIFY(request.method != "capture");
+        QCOMPARE(visibility.size(), 2);
+    }
+    void screenStopFailureAllowsAnotherStop() {
+        FakeBackend backend;
+        ScreenViewModel vm(backend);
+        backend.initialize();
+        emit backend.eventReceived("screenState", {{"id", "screen"}, {"state", "sharing"}});
+        vm.stop();
+        QCOMPARE(vm.state(), "stopping");
+        emit backend.eventReceived("screenState", {{"id", "screen"}, {"state", "sharing"}});
+        QCOMPARE(vm.state(), "stopping");
+        backend.take("screen/stop").reply({}, "stop failed");
+        QCOMPARE(vm.state(), "sharing");
+        QCOMPARE(vm.id(), "screen");
+        QCOMPARE(vm.detail(), "stop failed");
+        vm.stop();
+        backend.take("screen/stop").reply({}, {});
+        QCOMPARE(vm.state(), "stopped");
+    }
+    void uploadAndServerSettingsRejectOverlappingRequestsAndAlwaysReply() {
+        FakeBackend backend;
+        MemoryViewModel vm(backend);
+        vm.initialize({{"server", QJsonObject{{"configured", true}, {"url", "https://first.example"}}}});
+        const QJsonObject memory{{"id", "local"}, {"revision", 1}, {"status", "confirmed"}};
+        vm.prepareUpload(memory);
+        vm.prepareUpload(memory);
+        auto prepare = backend.take("upload/prepare");
+        for (const auto &request : backend.pending) QVERIFY(request.method != "upload/prepare");
+        int replies = 0;
+        vm.commitUpload("preview", [&replies](const QJsonValue &, const QString &error) {
+            QVERIFY(!error.isEmpty()); ++replies;
+        });
+        QCOMPARE(replies, 1);
+        prepare.reply(QJsonObject{{"id", "preview"}}, {});
+        vm.commitUpload("preview", [&replies](const QJsonValue &, const QString &error) {
+            QVERIFY(error.isEmpty()); ++replies;
+        });
+        vm.commitUpload("preview", [&replies](const QJsonValue &, const QString &error) {
+            QVERIFY(!error.isEmpty()); ++replies;
+        });
+        backend.take("upload/commit").reply({}, {});
+        QCOMPARE(replies, 3);
+        vm.configureServer("https://second.example", "token", [&replies](const QJsonValue &, const QString &error) {
+            QVERIFY(error.isEmpty()); ++replies;
+        });
+        vm.disconnectServer([&replies](const QJsonValue &, const QString &error) {
+            QVERIFY(!error.isEmpty()); ++replies;
+        });
+        for (const auto &request : backend.pending) QVERIFY(request.method != "server/disconnect");
+        backend.take("server/configure").reply(QJsonObject{{"configured", true}, {"url", "https://second.example"}}, {});
+        QCOMPARE(vm.serverSettings().value("url").toString(), "https://second.example");
+        vm.disconnectServer([&replies](const QJsonValue &, const QString &error) {
+            QVERIFY(!error.isEmpty()); ++replies;
+        });
+        backend.take("server/disconnect").reply({}, "offline");
+        QCOMPARE(vm.serverSettings().value("url").toString(), "https://second.example");
+        vm.disconnectServer([&replies](const QJsonValue &, const QString &error) {
+            QVERIFY(error.isEmpty()); ++replies;
+        });
+        backend.take("server/disconnect").reply(QJsonObject{}, {});
+        QVERIFY(vm.serverSettings().isEmpty());
+        QCOMPARE(replies, 7);
+    }
     void screenVoiceQuestionsAndAnswersBelongToTheSharingSession() {
         FakeBackend backend;
         DesktopViewModel desktop(backend, "unused", "unused", false, {});
@@ -102,15 +203,42 @@ class ViewModelTests final : public QObject {
         QVERIFY(messages.isEmpty());
         emit backend.eventReceived("screenVoiceTurn", {{"sessionId", screen.id()}, {"state", "asking"}, {"question", "看这里"}});
         QVERIFY(screen.asking());
+        QSignalSpy progress(&screen, &ScreenViewModel::progress);
+        emit backend.eventReceived("screenProgress", {{"sessionId", "old"}, {"text", "旧进度"}});
+        QVERIFY(progress.isEmpty());
+        emit backend.eventReceived("screenProgress", {{"sessionId", screen.id()}, {"text", "增量回复"}});
+        QCOMPARE(progress.size(), 1);
+        QCOMPARE(progress.at(0).at(0).toString(), "增量回复");
         emit backend.eventReceived("screenVoiceTurn", {{"sessionId", screen.id()}, {"state", "answered"},
                                    {"response", "答复"}, {"frameIds", QJsonArray{2}}});
         QVERIFY(!screen.asking());
+        QVERIFY(progress.last().at(0).toString().isEmpty());
         QCOMPARE(messages.size(), 2);
         QCOMPARE(messages.at(0).at(1).toString(), "看这里");
         QVERIFY(messages.at(1).at(0).toString().contains("#2"));
         QCOMPARE(messages.at(1).at(1).toString(), "答复");
         desktop.toggleVoice(screen.id());
         QCOMPARE(backend.take("voice/stop").params.value("screenSessionId").toString(), screen.id());
+    }
+    void staleScreenAnswerCannotCompleteTheNewSessionQuestion() {
+        FakeBackend backend;
+        ScreenViewModel vm(backend);
+        backend.initialize();
+        emit backend.eventReceived("screenState", {{"id", "a"}, {"state", "sharing"}});
+        vm.ask("first");
+        auto previous = backend.take("screen/ask");
+        emit backend.eventReceived("screenState", {{"id", "b"}, {"state", "sharing"}});
+        QVERIFY(!vm.asking());
+        vm.ask("second");
+        QSignalSpy messages(&vm, &ScreenViewModel::message);
+        previous.reply(QJsonObject{{"response", "obsolete"}}, {});
+        QVERIFY(messages.isEmpty());
+        QVERIFY(vm.asking());
+        QSignalSpy progress(&vm, &ScreenViewModel::progress);
+        backend.take("screen/ask").reply({}, "failed");
+        QVERIFY(!vm.asking());
+        QCOMPARE(progress.count(), 1);
+        QVERIFY(progress.first().at(0).toString().isEmpty());
     }
     void staleSelectionsAndDisconnectedRepliesCannotReplaceCurrentContent() {
         FakeBackend backend;

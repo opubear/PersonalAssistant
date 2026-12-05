@@ -9,6 +9,7 @@ class ScreenViewModel final : public QObject {
     QString id() const { return id_; }
     QString detail() const { return detail_; }
     bool connected() const { return connected_; }
+    bool supported() const { return supported_; }
     bool asking() const { return asking_ || voiceAsking_; }
     void start(int intervalMs, const QString &comparison, const QString &context);
     void stop();
@@ -16,6 +17,8 @@ class ScreenViewModel final : public QObject {
   signals:
     void changed();
     void newSession();
+    void sessionEnded();
+    void progress(const QString &text);
     void frame(const QJsonObject &data);
     void message(const QString &who, const QString &text);
     void accepted(const QString &text);
@@ -25,6 +28,9 @@ class ScreenViewModel final : public QObject {
     void showAnswer(const QJsonObject &answer);
     BackendGateway &backend_;
     QString id_, state_ = "stopped", detail_;
+    QJsonObject stateBeforeStop_;
     bool connected_ = false, asking_ = false, voiceAsking_ = false;
+    bool resetContextOnStop_ = false;
+    bool supported_ = true;
     int revision_ = 0;
 };

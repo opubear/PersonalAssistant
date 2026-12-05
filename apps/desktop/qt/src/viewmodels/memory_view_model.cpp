@@ -4,6 +4,9 @@
 MemoryViewModel::MemoryViewModel(BackendGateway &backend, QObject *parent) : QObject(parent), backend_(backend) {
     connect(&backend_, &BackendGateway::disconnected, this, [this] {
         ready_ = false;
+        uploading_ = false;
+        configuringServer_ = false;
+        ++connectionRevision_;
         ++localRevision_;
         ++serverRevision_;
         ++selectionRevision_;
@@ -18,7 +21,7 @@ void MemoryViewModel::initialize(const QJsonObject &state) {
     refreshLocal();
 }
 bool MemoryViewModel::canUpload(const QJsonObject &memory, bool local) const {
-    return ready_ && !uploading_ && local && !memory.isEmpty() && memory.value("status").toString() == "confirmed" &&
+    return ready_ && !uploading_ && !configuringServer_ && local && !memory.isEmpty() && memory.value("status").toString() == "confirmed" &&
            serverSettings_.value("configured").toBool();
 }
 void MemoryViewModel::refreshLocal() {
@@ -37,7 +40,7 @@ void MemoryViewModel::refreshLocal() {
     });
 }
 void MemoryViewModel::refreshServer() {
-    if (!ready_)
+    if (!ready_ || configuringServer_)
         return;
     const auto revision = ++serverRevision_;
     backend_.request("server/list", {}, [this, revision](const QJsonValue &value, const QString &error) {
@@ -99,9 +102,11 @@ void MemoryViewModel::prepareUpload(const QJsonObject &memory) {
     if (!canUpload(memory, true))
         return;
     uploading_ = true;
+    const auto revision = connectionRevision_;
     emit stateChanged();
     backend_.request("upload/prepare", {{"id", memory.value("id")}, {"revision", memory.value("revision")}},
-                     [this](const QJsonValue &value, const QString &error) {
+                     [this, revision](const QJsonValue &value, const QString &error) {
+                         if (revision != connectionRevision_) return;
                          uploading_ = false;
                          emit stateChanged();
                          if (!error.isEmpty())
@@ -124,11 +129,18 @@ void MemoryViewModel::prepareUpload(const QJsonObject &memory) {
                      });
 }
 void MemoryViewModel::commitUpload(const QString &id, BackendGateway::Reply reply) {
-    if (uploading_)
+    if (!ready_ || uploading_ || configuringServer_) {
+        if (reply) reply({}, ready_ ? "上传或服务器设置正在处理中，请稍后重试。" : "后端未连接。");
         return;
+    }
     uploading_ = true;
+    const auto revision = connectionRevision_;
     emit stateChanged();
-    backend_.request("upload/commit", {{"id", id}}, [this, reply](const QJsonValue &value, const QString &error) {
+    backend_.request("upload/commit", {{"id", id}}, [this, revision, reply](const QJsonValue &value, const QString &error) {
+        if (revision != connectionRevision_) {
+            if (reply) reply({}, "后端连接已改变，请重新预览。");
+            return;
+        }
         uploading_ = false;
         emit stateChanged();
         refreshLocal();
@@ -136,36 +148,39 @@ void MemoryViewModel::commitUpload(const QString &id, BackendGateway::Reply repl
             emit message("上传未完成：" + error + "。可再次选择上传以查看快照并手动重试。");
         else
             emit message("所选记忆及关联原件已上传。其他本地资料未上传。");
-        reply(value, error);
+        if (reply) reply(value, error);
     });
 }
 void MemoryViewModel::configureServer(const QString &url, const QString &token, BackendGateway::Reply reply) {
-    backend_.request("server/configure", {{"url", url.trimmed()}, {"token", token.trimmed()}},
-                     [this, reply](const QJsonValue &value, const QString &error) {
-                         if (error.isEmpty()) {
-                             ++serverRevision_;
-                             server_ = {};
-                             serverSettings_ = value.toObject();
-                             ++selectionRevision_;
-                             emit serverChanged();
-                             emit stateChanged();
-                             refreshLocal();
-                         }
-                         reply(value, error);
-                     });
+    changeServer("server/configure", {{"url", url.trimmed()}, {"token", token.trimmed()}}, std::move(reply));
 }
 void MemoryViewModel::disconnectServer(BackendGateway::Reply reply) {
-    backend_.request("server/disconnect", {}, [this, reply](const QJsonValue &value, const QString &error) {
+    changeServer("server/disconnect", {}, std::move(reply));
+}
+void MemoryViewModel::changeServer(const QString &method, const QJsonObject &params, BackendGateway::Reply reply) {
+    if (!ready_ || uploading_ || configuringServer_) {
+        if (reply) reply({}, ready_ ? "上传或服务器设置正在处理中，请稍后重试。" : "后端未连接。");
+        return;
+    }
+    configuringServer_ = true;
+    const auto revision = connectionRevision_;
+    emit stateChanged();
+    backend_.request(method, params, [this, revision, reply](const QJsonValue &value, const QString &error) {
+        if (revision != connectionRevision_) {
+            if (reply) reply({}, "后端连接已改变，请重试。");
+            return;
+        }
+        configuringServer_ = false;
         if (error.isEmpty()) {
             ++serverRevision_;
             server_ = {};
-            serverSettings_ = {};
+            serverSettings_ = value.toObject();
             ++selectionRevision_;
             emit serverChanged();
-            emit stateChanged();
             refreshLocal();
         }
-        reply(value, error);
+        emit stateChanged();
+        if (reply) reply(value, error);
     });
 }
 void MemoryViewModel::select(const QJsonObject &memory, bool local) {

@@ -4,6 +4,8 @@
 #include <QSettings>
 #include "image_preview.h"
 #include "memory_panel.h"
+#include "screen_panel.h"
+#include "viewmodels/screen_view_model.h"
 #include <QAction>
 #include <QFileInfo>
 #include <QFile>
@@ -30,6 +32,20 @@
 #include <QMenu>
 #include <QSystemTrayIcon>
 #include <QScrollArea>
+#include <QTimer>
+#include <QRandomGenerator>
+
+class DeferredFrontendBackend final : public BackendGateway {
+public:
+    QList<QPair<QString, Reply>> pending;
+    void start(const QString &, const QString &, bool, const QStringList &) override {}
+    void request(const QString &method, const QJsonObject &, Reply reply) override {
+        if (method == "memory/list") { if (reply) reply(QJsonArray{}, {}); }
+        else pending.append({method, std::move(reply)});
+    }
+    void shutdown() override {}
+    bool isRunning() const override { return true; }
+};
 
 class FrontendTests : public QObject {
     Q_OBJECT
@@ -55,6 +71,227 @@ private slots:
     }
     void cleanupTestCase() { qputenv("PATH", originalPath_); }
 
+    void screenStartFailureRetainsStrategyUntilTheSessionEnds() {
+        BackendClient backend;
+        DesktopViewModel desktop(backend, {}, {}, false, {});
+        ScreenViewModel model(backend);
+        ScreenPanel panel(model, desktop);
+        emit backend.connected({});
+        auto *context = panel.findChild<QComboBox *>("screenContext");
+        auto *toggle = panel.findChild<QPushButton *>("screenToggle");
+        context->setCurrentIndex(1);
+        toggle->click(); // This gateway has no process, so screen/start fails.
+        QCOMPARE(model.state(), "stopped");
+        QCOMPARE(context->currentData().toString(), "direct");
+        emit backend.connected({});
+        QCOMPARE(context->currentData().toString(), "direct");
+        emit backend.eventReceived("screenState", {{"id", "screen"}, {"state", "sharing"}});
+        toggle->click();
+        QVERIFY(toggle->isEnabled());
+        QCOMPARE(model.state(), "sharing");
+        emit backend.eventReceived("screenState", {{"id", "screen"}, {"state", "stopped"}});
+        QCOMPARE(context->currentData().toString(), "summary");
+    }
+
+    void closeWhileBackendIsStartingCompletesAsynchronously() {
+        QTemporaryDir directory;
+        QFile script(directory.filePath("idle.py"));
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        script.write("import sys\nsys.stdin.read()\n");
+        script.close();
+        BackendClient backend;
+        QSignalSpy stopped(&backend, &BackendClient::stopped);
+        QSignalSpy connected(&backend, &BackendClient::connected);
+        backend.start(QStandardPaths::findExecutable("python3"), directory.path(), false, {script.fileName()});
+        QVERIFY(backend.isRunning());
+        backend.shutdown();
+        QVERIFY(stopped.isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(stopped.size(), 1, 2000);
+        QVERIFY(connected.isEmpty());
+    }
+    void disconnectedCaptureImmediatelyRestoresWindow() {
+        MainWindow window({}, {}, false);
+        auto *backend = window.findChild<BackendClient *>();
+        auto *capture = window.findChild<QPushButton *>("captureButton");
+        const QJsonObject initial{{"permissions", QJsonObject{{"captureSupported", true}, {"captureMode", "focusedWindow"}}}};
+        window.show();
+        emit backend->connected(initial);
+        QVERIFY(capture->isEnabled());
+        capture->click();
+        QVERIFY(!window.isVisible());
+        emit backend->disconnected("test disconnect");
+        QVERIFY(window.isVisible());
+        emit backend->connected(initial);
+        QVERIFY(capture->isEnabled());
+        window.hide();
+        capture->click();
+        emit backend->disconnected("test disconnect");
+        QVERIFY(!window.isVisible());
+    }
+    void screenVoiceShowsReplyAndMuteOnlyForItsActiveSession() {
+        BackendClient backend;
+        DesktopViewModel desktop(backend, {}, {}, false, {});
+        ScreenViewModel model(backend);
+        ScreenPanel panel(model, desktop);
+        emit backend.connected({});
+        emit backend.eventReceived("screenState", {{"id", "screen"}, {"state", "sharing"}});
+        QJsonObject voice{{"supported", true}, {"state", "connecting"}, {"screenSessionId", "screen"}};
+        auto *status = panel.findChild<QLabel *>("screenVoiceStatus");
+        emit backend.eventReceived("voiceState", voice);
+        QVERIFY(status->text().contains("正在连接"));
+        voice.insert("state", "listening");
+        voice.insert("progress", "audioSubmitted");
+        emit backend.eventReceived("voiceState", voice);
+        QVERIFY(status->text().contains("等待回复"));
+        voice.insert("continuousInput", true);
+        emit backend.eventReceived("voiceState", voice);
+        QVERIFY(status->text().contains("正在收音"));
+        voice.insert("progress", "inputRecognized");
+        emit backend.eventReceived("voiceState", voice);
+        QVERIFY(!status->text().contains("正在收音"));
+        voice.insert("progress", "replyAudioReceived");
+        voice.insert("replyAudio", QJsonObject{{"durationMs", 2000}, {"peakDbfs", -12}});
+        voice.insert("outputSilenced", true);
+        emit backend.eventReceived("voiceState", voice);
+        QVERIFY(status->text().contains("已收到回复音频"));
+        QVERIFY(status->text().contains("2.00 秒"));
+        QVERIFY(status->text().contains("静音"));
+        voice.remove("outputSilenced");
+        emit backend.eventReceived("voiceState", voice);
+        QVERIFY(!status->text().contains("静音"));
+        emit backend.eventReceived("screenVoiceTurn", {{"sessionId", "screen"}, {"state", "asking"}, {"question", "正在说的问题"}});
+        emit backend.eventReceived("screenVoiceTurn", {{"sessionId", "screen"}, {"state", "answered"}, {"response", "当前回答"}});
+        const auto transcript = panel.findChild<QTextBrowser *>("screenTranscript")->toPlainText();
+        QVERIFY(transcript.indexOf("正在说的问题") < transcript.indexOf("当前回答"));
+        emit backend.eventReceived("voiceState", {{"supported", true}, {"state", "stopped"}});
+        QVERIFY(status->text().isEmpty());
+        emit backend.eventReceived("screenState", {{"id", "new-screen"}, {"state", "sharing"}});
+        emit backend.eventReceived("voiceState", voice);
+        QVERIFY(!status->text().contains("回复音频"));
+    }
+    void backendAdvertisesReaderDefaultsAndProviderOptions() {
+        MainWindow window({}, {}, false);
+        auto *backend = window.findChild<BackendClient *>();
+        auto *provider = window.findChild<QComboBox *>("readerProvider");
+        auto *model = window.findChild<QLineEdit *>("readerModel");
+        auto *effort = window.findChild<QComboBox *>("readerReasoningEffort");
+        const QJsonObject config{{"provider", "codex"}, {"executable", "codex"}, {"arguments", QJsonArray{"app-server"}}};
+        emit backend->connected({{"reader", QJsonObject{{"configured", true}, {"configuration", config}}},
+                                 {"agentProviders", QJsonArray{"codex", "openai", "deepseek", "pi", "dsh"}},
+                                 {"readerDefaults", QJsonObject{{"model", "synthetic-default"}, {"reasoningEffort", "high"}}}});
+        QCOMPARE(provider->count(), 5);
+        QCOMPARE(model->text(), "synthetic-default");
+        QCOMPARE(effort->currentData().toString(), "high");
+        provider->setCurrentText("pi");
+        QVERIFY(model->text().isEmpty());
+        QVERIFY(!model->isEnabled());
+        provider->setCurrentText("codex");
+        QCOMPARE(model->text(), "synthetic-default");
+    }
+    void largePreviewRunsAsynchronouslyAndKeepsScaledDimensions() {
+        QTemporaryDir directory;
+        const auto path = directory.filePath("large.png");
+        QImage input(2500, 2500, QImage::Format_RGB888);
+        QRandomGenerator generator(42);
+        for (int y = 0; y < input.height(); ++y)
+            generator.fillRange(reinterpret_cast<quint32 *>(input.scanLine(y)), input.bytesPerLine() / 4);
+        QVERIFY(input.save(path));
+        const auto bytes = QFileInfo(path).size();
+        QVERIFY(bytes > 17 * 1024 * 1024 && bytes < 20 * 1024 * 1024);
+        QImage decoded;
+        QString error;
+        bool complete = false;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        loadPreviewImage(this, path, {}, {600, 240}, [&](const QImage &result, const QString &detail) {
+            decoded = result; error = detail; complete = true;
+        });
+        QVERIFY(!complete);
+        QTRY_VERIFY_WITH_TIMEOUT(complete, 3000);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(decoded.size(), QSize(240, 240));
+        qInfo() << "preview bytes" << bytes << "elapsed ms" << elapsed.elapsed();
+    }
+    void thinScreenshotRetainsOnePixelInPreview() {
+        QTemporaryDir directory;
+        const auto path = directory.filePath("thin.png");
+        QImage input(1, 2000, QImage::Format_RGB32);
+        input.fill(Qt::green);
+        QVERIFY(input.save(path));
+        QSize decoded;
+        loadPreviewImage(this, path, {}, {240, 240}, [&](const QImage &image, const QString &) {
+            decoded = image.size();
+        });
+        QTRY_COMPARE(decoded, QSize(1, 240));
+    }
+    void longConversationAndIdleAnalysisStayBounded() {
+        MainWindow window({}, {}, false);
+        window.show();
+        auto *backend = window.findChild<BackendClient *>();
+        auto *timer = window.findChild<QTimer *>("analysisTimer");
+        auto *transcript = window.findChild<QTextBrowser *>("transcript");
+        emit backend->connected({});
+        QVERIFY(!timer->isActive());
+        QElapsedTimer elapsed;
+        elapsed.start();
+        const QString reply(9000, 'a');
+        for (int i = 0; i < 75; ++i)
+            emit backend->eventReceived("voiceAnswer", {{"response", reply + QString::number(i)}});
+        QVERIFY(transcript->document()->characterCount() <= 512 * 1024);
+        QVERIFY(transcript->toPlainText().contains(reply + "74"));
+        QVERIFY(!transcript->toPlainText().contains(reply + "0"));
+        window.showMinimized();
+        QVERIFY(!timer->isActive());
+        qInfo() << "rendered 75 replies in ms" << elapsed.elapsed()
+                << "retained characters" << transcript->document()->characterCount();
+    }
+    void uploadAndServerDialogsRestoreControlsOnFailureOrBusy() {
+        DeferredFrontendBackend backend;
+        MemoryViewModel vm(backend);
+        MemoryPanel panel(&vm);
+        vm.initialize({{"server", QJsonObject{{"configured", true}, {"url", "https://old.example"}}}});
+        panel.show();
+        emit vm.uploadPrepared({{"id", "first-preview"}});
+        auto *first = panel.findChild<QDialog *>("uploadPreview");
+        emit vm.uploadPrepared({{"id", "second-preview"}});
+        auto *second = panel.findChildren<QDialog *>("uploadPreview").last();
+        QVERIFY(first != second);
+        auto *firstButtons = first->findChild<QDialogButtonBox *>();
+        auto *secondButtons = second->findChild<QDialogButtonBox *>();
+        firstButtons->button(QDialogButtonBox::Ok)->click();
+        QCOMPARE(backend.pending.size(), 1);
+        QVERIFY(!firstButtons->isEnabled());
+        secondButtons->button(QDialogButtonBox::Ok)->click();
+        QCOMPARE(backend.pending.size(), 1);
+        QVERIFY(secondButtons->isEnabled());
+        backend.pending.takeFirst().second({}, "fake failure");
+        QVERIFY(firstButtons->isEnabled());
+        QVERIFY(first->isVisible());
+        first->reject();
+        secondButtons->button(QDialogButtonBox::Ok)->click();
+        QCOMPARE(backend.pending.size(), 1);
+        backend.pending.takeFirst().second({}, {});
+        QTRY_VERIFY(panel.findChildren<QDialog *>("uploadPreview").isEmpty());
+        panel.findChild<QPushButton *>("serverSettingsButton")->click();
+        auto *settings = panel.findChild<QDialog *>("serverConnectionDialog");
+        auto *save = settings->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save);
+        auto *disconnect = settings->findChild<QPushButton *>("serverDisconnectButton");
+        settings->findChild<QLineEdit *>("serverUrl")->setText("https://new.example");
+        save->click();
+        QVERIFY(!save->isEnabled());
+        QVERIFY(!disconnect->isEnabled());
+        disconnect->click();
+        QCOMPARE(backend.pending.size(), 1);
+        QCOMPARE(backend.pending.first().first, "server/configure");
+        backend.pending.takeFirst().second({}, "fake failure");
+        QVERIFY(save->isEnabled());
+        QVERIFY(disconnect->isEnabled());
+        save->click();
+        backend.pending.takeFirst().second(QJsonObject{{"configured", true}, {"url", "https://new.example"}}, {});
+        QCOMPARE(vm.serverSettings().value("url").toString(), "https://new.example");
+        QTRY_VERIFY(!panel.findChild<QDialog *>("serverConnectionDialog"));
+    }
+
     void undecodableOriginalCannotBeConfirmedForUpload() {
         QTemporaryDir directory;
         const auto path = directory.filePath("truncated.png");
@@ -65,7 +302,7 @@ private slots:
         MemoryPanel panel(&vm);
         QSignalSpy errors(&panel, &MemoryPanel::message);
         emit vm.uploadPrepared({{"id", "synthetic-upload"}, {"attachment", QJsonObject{{"path", path}, {"mimeType", "image/png"}}}});
-        QCOMPARE(errors.size(), 1);
+        QTRY_COMPARE(errors.size(), 1);
         QVERIFY(errors[0][0].toString().contains("无法预览关联图片"));
         QTRY_VERIFY(!panel.findChild<QDialog *>("uploadPreview"));
     }
@@ -127,9 +364,12 @@ for line in sys.stdin:
         QVERIFY(helper.open(QIODevice::WriteOnly));
         helper.write("#!" + python.toUtf8() + "\n");
         helper.write(R"PY(import base64, json, pathlib, sys
-if sys.argv[1:] == ["capture", "--screen"]:
-    pixels = pathlib.Path(__file__).with_name("test.png").read_bytes()
-    print(json.dumps({"png": base64.b64encode(pixels).decode()}))
+if sys.argv[1:] == ["share-screen"]:
+    for line in sys.stdin:
+        request = json.loads(line)
+        assert request["method"] == "frame"
+        pixels = pathlib.Path(__file__).with_name("test.png").read_bytes()
+        print(json.dumps({"id": request["id"], "result": {"png": base64.b64encode(pixels).decode()}}), flush=True)
 else:
     print(json.dumps({"platform": "Linux", "captureBackend": "x11"}))
 )PY");
@@ -448,6 +688,7 @@ for line in sys.stdin:
         QVERIFY(preview->findChild<QPlainTextEdit *>()->toPlainText().contains("LOCAL_ORIGINAL"));
         QVERIFY(preview->findChild<QPlainTextEdit *>()->toPlainText().contains("text/plain"));
         auto *buttons = preview->findChild<QDialogButtonBox *>();
+        QTRY_VERIFY(buttons->button(QDialogButtonBox::Ok)->isEnabled());
         QVERIFY(buttons->button(QDialogButtonBox::Cancel)->isDefault());
         QCOMPARE(remote->topLevelItemCount(), 0);
         QTest::mouseClick(buttons->button(QDialogButtonBox::Ok), Qt::LeftButton);
@@ -471,6 +712,35 @@ for line in sys.stdin:
         client.start(directory.filePath("does-not-exist"), directory.path(), false);
         QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 3000);
         QVERIFY(!client.isRunning());
+    }
+
+    void nestedBackendCallbacksPreserveFrameOrder() {
+        QTemporaryDir directory;
+        QFile script(directory.filePath("frames.py"));
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        script.write(R"(import json, sys
+initialize = json.loads(sys.stdin.readline())
+print(json.dumps({"id": initialize["id"], "result": {"protocolVersion": 1}}))
+print('{"event":"first"}\n{"event":"second"}', flush=True)
+sys.stdin.readline()
+print('{"event":"third"}', flush=True)
+)");
+        script.close();
+        BackendClient client;
+        QSignalSpy stopped(&client, &BackendClient::stopped);
+        QStringList events;
+        QEventLoop nested;
+        connect(&client, &BackendGateway::eventReceived, this, [&](const QString &name, const QJsonObject &) {
+            events.append(name);
+            if (name == "first") {
+                client.request("more", {});
+                QTimer::singleShot(2000, &nested, &QEventLoop::quit);
+                nested.exec();
+            } else if (name == "third") nested.quit();
+        });
+        client.start(QStandardPaths::findExecutable("python3"), directory.path(), false, {script.fileName()});
+        QTRY_COMPARE_WITH_TIMEOUT(stopped.count(), 1, 4000);
+        QCOMPARE(events, (QStringList{"first", "second", "third"}));
     }
 
     void realBackendPersistsTextAndRepliesToConcurrentRequests() {

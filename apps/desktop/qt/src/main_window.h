@@ -21,6 +21,7 @@ class MemoryPanel;
 class ImagePreview;
 class QAction;
 class QSystemTrayIcon;
+class QTimer;
 
 // View: widget composition, rendering, native dialogs and window lifecycle only.
 class MainWindow final : public QMainWindow {
@@ -35,6 +36,7 @@ class MainWindow final : public QMainWindow {
   protected:
     void closeEvent(QCloseEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    bool event(QEvent *event) override;
 
   private:
     void buildInterface();
@@ -71,12 +73,15 @@ class MainWindow final : public QMainWindow {
     QStackedWidget *conversationStack_ = nullptr, *libraryStack_ = nullptr;
     MemoryPanel *memories_ = nullptr;
     QPushButton *remember_ = nullptr, *memoryNavigation_ = nullptr;
+    QPushButton *settingsToggle_ = nullptr;
     QTreeWidget *library_ = nullptr;
     QLineEdit *filter_ = nullptr, *executable_ = nullptr, *arguments_ = nullptr, *agentModel_ = nullptr;
     QComboBox *provider_ = nullptr, *readerProvider_ = nullptr, *readerEffort_ = nullptr;
     QLineEdit *readerExecutable_ = nullptr, *readerArguments_ = nullptr, *readerModel_ = nullptr;
     QPlainTextEdit *basePrompt_ = nullptr, *input_ = nullptr, *content_ = nullptr;
     QTextBrowser *transcript_ = nullptr;
+    QTimer *analysisTimer_ = nullptr;
+    quint64 imageRevision_ = 0;
     ImagePreview *image_ = nullptr;
     QLabel *summary_ = nullptr, *connection_ = nullptr, *agentStatus_ = nullptr, *permissionStatus_ = nullptr;
     QLabel *libraryCount_ = nullptr, *libraryEmpty_ = nullptr, *composerHint_ = nullptr;

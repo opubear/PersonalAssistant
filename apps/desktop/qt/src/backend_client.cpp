@@ -9,7 +9,9 @@ BackendClient::BackendClient(QObject *parent) : BackendGateway(parent) {
         diagnostics_ = diagnostics_.right(8192);
     });
     connect(&process_, &QProcess::started, this, [this] {
+        if (closing_) return;
         request("initialize", {}, [this](const QJsonValue &value, const QString &error) {
+            if (closing_) return;
             if (!error.isEmpty()) { emit disconnected(error); shutdown(); return; }
             const auto initial = value.toObject();
             if (initial.value("protocolVersion").toInt() != 1) {
@@ -24,7 +26,7 @@ BackendClient::BackendClient(QObject *parent) : BackendGateway(parent) {
         if (error != QProcess::FailedToStart) return;
         const auto message = "无法启动后端：" + process_.errorString();
         failPending(message);
-        emit disconnected(message);
+        if (!closing_) emit disconnected(message);
         emit stopped();
     });
     connect(&process_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [this](int code, QProcess::ExitStatus) {
@@ -37,19 +39,20 @@ BackendClient::BackendClient(QObject *parent) : BackendGateway(parent) {
 }
 
 BackendClient::~BackendClient() {
-    // Normal UI shutdown waits asynchronously. This is only the destruction
-    // fallback, and gives the service time to stop its own agent children.
     process_.disconnect(this);
     pending_.clear();
     if (process_.state() != QProcess::NotRunning) {
-        process_.closeWriteChannel();
-        if (!process_.waitForFinished(3500)) { process_.kill(); process_.waitForFinished(1000); }
+        process_.kill();
+        process_.waitForFinished(1000);
     }
 }
 
 void BackendClient::start(const QString &executable, const QString &directory, bool hotkey, const QStringList &prefix) {
     if (process_.state() != QProcess::NotRunning) return;
     closing_ = false;
+    invalid_ = false;
+    ++processRevision_;
+    consumed_ = scanned_ = 0;
     buffer_.clear(); diagnostics_.clear();
     QStringList arguments = prefix;
     arguments << "--directory" << directory;
@@ -58,10 +61,10 @@ void BackendClient::start(const QString &executable, const QString &directory, b
     process_.start(executable, arguments);
 }
 
-bool BackendClient::isRunning() const { return process_.state() == QProcess::Running; }
+bool BackendClient::isRunning() const { return process_.state() != QProcess::NotRunning; }
 
 void BackendClient::request(const QString &method, const QJsonObject &params, Reply reply) {
-    if (!isRunning() || closing_) {
+    if (process_.state() != QProcess::Running || closing_) {
         if (reply) reply({}, "后端未连接。");
         return;
     }
@@ -75,17 +78,29 @@ void BackendClient::request(const QString &method, const QJsonObject &params, Re
 }
 
 void BackendClient::consume() {
+    if (invalid_) { process_.readAllStandardOutput(); return; }
     buffer_ += process_.readAllStandardOutput();
+    const qsizetype maxFrame = 64 * 1024 * 1024;
+    const auto invalidate = [this](const QString &message) {
+        invalid_ = true;
+        buffer_.clear();
+        shutdown();
+        failPending(message);
+        emit disconnected(message);
+    };
+    const auto revision = processRevision_;
     qsizetype newline;
-    while ((newline = buffer_.indexOf('\n')) >= 0) {
-        const auto line = buffer_.left(newline);
-        buffer_.remove(0, newline + 1);
+    while (!invalid_ && processRevision_ == revision && (newline = buffer_.indexOf('\n', scanned_)) >= 0) {
+        if (newline - consumed_ > maxFrame) { invalidate("后端单条数据超过限制，连接已停止。"); return; }
+        const auto line = buffer_.mid(consumed_, newline - consumed_);
+        // A callback can enter a nested event loop. A nested consume must resume
+        // at the next record, including records already in this batch.
+        consumed_ = scanned_ = newline + 1;
         if (line.trimmed().isEmpty()) continue;
         QJsonParseError error;
         const auto document = QJsonDocument::fromJson(line, &error);
         if (error.error != QJsonParseError::NoError || !document.isObject()) {
-            emit disconnected("后端返回了无效数据：" + error.errorString());
-            shutdown();
+            invalidate("后端返回了无效数据：" + error.errorString());
             return;
         }
         const auto record = document.object();
@@ -96,10 +111,11 @@ void BackendClient::consume() {
             if (callback) callback(record.value("result"), record.value("error").toObject().value("message").toString());
         }
     }
-    if (buffer_.size() > 64 * 1024 * 1024) {
-        emit disconnected("后端单条数据超过限制，连接已停止。");
-        shutdown();
-    }
+    if (invalid_ || processRevision_ != revision) return;
+    if (consumed_) buffer_.remove(0, consumed_);
+    consumed_ = 0;
+    scanned_ = buffer_.size();
+    if (scanned_ > maxFrame) invalidate("后端单条数据超过限制，连接已停止。");
 }
 
 void BackendClient::failPending(const QString &reason) {
@@ -110,11 +126,11 @@ void BackendClient::failPending(const QString &reason) {
 
 void BackendClient::shutdown() {
     if (closing_) return;
-    if (isRunning()) request("shutdown", {});
+    if (process_.state() == QProcess::Running && !invalid_) request("shutdown", {});
     closing_ = true;
     process_.closeWriteChannel();
     // The service normally exits after 2.5 seconds of agent cleanup.
-    QTimer::singleShot(6000, this, [this] {
-        if (closing_ && process_.state() != QProcess::NotRunning) process_.kill();
+    QTimer::singleShot(6000, this, [this, revision = processRevision_] {
+        if (closing_ && revision == processRevision_ && isRunning()) process_.kill();
     });
 }

@@ -62,6 +62,16 @@ ScreenPanel::ScreenPanel(ScreenViewModel &model, DesktopViewModel &desktop, QWid
     auto *chat = new QTextBrowser;
     chat->setObjectName("screenTranscript");
     layout->addWidget(chat, 1);
+    auto *progress = new QLabel;
+    progress->setObjectName("screenProgress");
+    progress->setWordWrap(true);
+    progress->setTextFormat(Qt::PlainText);
+    progress->hide();
+    layout->addWidget(progress);
+    connect(&model, &ScreenViewModel::progress, this, [progress](const QString &text) {
+        progress->setText(text.right(1000));
+        progress->setVisible(!text.isEmpty());
+    });
     auto *input = new QPlainTextEdit;
     input->setObjectName("screenInput");
     input->setPlaceholderText("结合当前画面提问，可用画面编号指明细节…");
@@ -75,6 +85,7 @@ ScreenPanel::ScreenPanel(ScreenViewModel &model, DesktopViewModel &desktop, QWid
     voice->setObjectName("screenVoiceButton");
     auto *voiceStatus = new QLabel;
     voiceStatus->setObjectName("screenVoiceStatus");
+    voiceStatus->setWordWrap(true);
     actions->addWidget(voice);
     actions->addWidget(voiceStatus);
     actions->addStretch();
@@ -93,11 +104,16 @@ ScreenPanel::ScreenPanel(ScreenViewModel &model, DesktopViewModel &desktop, QWid
                           phase != "stopping" && (ownsVoice || (!active && !model.asking())));
         voice->setText(ownsVoice ? "停止语音" : "语音提问");
         voice->setToolTip(supported ? "用麦克风向当前屏幕对话提问，通过扬声器收听答复。" : "当前平台未提供语音采集。");
-        voiceStatus->setText(!active ? "" : !ownsVoice ? "其他对话正在使用麦克风"
-                             : phase == "waiting" ? "麦克风已开启 · 等待说话"
-                             : phase == "listening" ? "语音已连接"
-                             : phase == "connecting" ? "正在连接语音服务…"
-                             : phase == "stopping" ? "正在停止语音…" : "正在启动麦克风…");
+        QString hint = !active || model.state() != "sharing" ? "" : !ownsVoice ? "其他对话正在使用麦克风"
+                       : phase == "waiting" ? "麦克风已开启 · 等待说话"
+                       : phase == "listening" ? "语音已连接"
+                       : phase == "connecting" ? "正在连接语音服务…"
+                       : phase == "stopping" ? "正在停止语音…" : "正在启动麦克风…";
+        if (ownsVoice && model.state() == "sharing" && phase == "listening") {
+            const auto reply = DesktopViewModel::voiceReplyHint(info);
+            if (!reply.isEmpty()) hint += " · " + reply;
+        }
+        voiceStatus->setText(hint);
     };
     connect(&desktop, &DesktopViewModel::stateChanged, this, renderVoice);
     connect(&model, &ScreenViewModel::changed, this, renderVoice);
@@ -114,6 +130,7 @@ ScreenPanel::ScreenPanel(ScreenViewModel &model, DesktopViewModel &desktop, QWid
         model.start(qRound(interval->value() * 1000), comparison->currentData().toString(), context->currentData().toString());
     });
     connect(&model, &ScreenViewModel::newSession, this, [frames, chat] { frames->clear(); chat->clear(); });
+    connect(&model, &ScreenViewModel::sessionEnded, this, [context] { context->setCurrentIndex(0); });
     connect(&model, &ScreenViewModel::frame, this, [frames](const QJsonObject &data) {
         QPixmap thumbnail;
         if (!thumbnail.loadFromData(QByteArray::fromBase64(data.value("thumbnail").toString().toLatin1()), "PNG")) return;
@@ -134,7 +151,7 @@ ScreenPanel::ScreenPanel(ScreenViewModel &model, DesktopViewModel &desktop, QWid
         interval->setEnabled(stopped);
         comparison->setEnabled(stopped);
         context->setEnabled(stopped);
-        toggle->setEnabled(model.connected() && state != "stopping");
+        toggle->setEnabled(model.connected() && model.supported() && state != "stopping");
         toggle->setText(stopped ? "开始共享" : state == "starting" ? "取消启动" : "结束共享");
         send->setEnabled(state == "sharing" && !model.asking());
         send->setText(model.asking() ? "正在回复…" : "发送提问");
@@ -143,7 +160,7 @@ ScreenPanel::ScreenPanel(ScreenViewModel &model, DesktopViewModel &desktop, QWid
                              : state == "stopping" ? "正在结束共享…"
                              : "正在共享屏幕 · 本轮使用所选的画面上下文";
         status->setText(model.detail().isEmpty() ? hint : model.detail());
-        if (stopped) { frames->clear(); context->setCurrentIndex(0); }
+        if (stopped) frames->clear();
     };
     connect(&model, &ScreenViewModel::changed, this, render);
     render();

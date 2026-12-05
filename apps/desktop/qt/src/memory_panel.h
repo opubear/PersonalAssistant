@@ -42,5 +42,6 @@ class MemoryPanel final : public QWidget {
     QPlainTextEdit *detail_;
     QPushButton *edit_, *remove_, *upload_, *original_;
     QJsonObject serverSettings_;
+    quint64 imageRevision_ = 0;
     void renderState();
 };

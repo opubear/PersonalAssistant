@@ -19,8 +19,12 @@ private:
     void failPending(const QString &reason);
     QProcess process_;
     QByteArray buffer_;
+    qsizetype consumed_ = 0;
+    qsizetype scanned_ = 0;
     QByteArray diagnostics_;
     QHash<QString, Reply> pending_;
     quint64 sequence_ = 0;
+    quint64 processRevision_ = 0;
     bool closing_ = false;
+    bool invalid_ = false;
 };

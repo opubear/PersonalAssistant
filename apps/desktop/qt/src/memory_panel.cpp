@@ -160,31 +160,23 @@ MemoryPanel::MemoryPanel(MemoryViewModel *viewModel, QWidget *parent) : QWidget(
     connect(viewModel_, &MemoryViewModel::uploadPrepared, this, &MemoryPanel::previewUpload);
     connect(viewModel_, &MemoryViewModel::message, this, &MemoryPanel::failure);
     connect(viewModel_, &MemoryViewModel::originalLoaded, this, [this](const QJsonObject &record, bool local) {
-        if (local) {
-            if (record.contains("text"))
-                detail_->appendPlainText("\n原始资料：\n" + record.value("text").toString());
-            else {
-                QImageReader reader(record.value("path").toString());
-                reader.setAutoTransform(true);
-                if (reader.size().isValid())
-                    reader.setScaledSize(reader.size().scaled(1040, 600, Qt::KeepAspectRatio));
-                image_->setPreview(QPixmap::fromImage(reader.read()));
-                image_->show();
-            }
-        } else {
-            const auto bytes = QByteArray::fromBase64(record.value("data").toString().toLatin1());
-            if (record.value("mimeType").toString() == "text/plain")
-                detail_->appendPlainText("\n服务器原件：\n" + QString::fromUtf8(bytes));
-            else {
-                QPixmap pixmap;
-                if (!pixmap.loadFromData(bytes)) {
-                    failure("服务器图片无法预览");
-                    return;
-                }
-                image_->setPreview(pixmap);
-                image_->show();
-            }
+        const auto revision = ++imageRevision_;
+        if (local && record.contains("text")) {
+            detail_->appendPlainText("\n原始资料：\n" + record.value("text").toString());
+            return;
         }
+        if (!local && record.value("mimeType").toString() == "text/plain") {
+            const auto bytes = QByteArray::fromBase64(record.value("data").toString().toLatin1());
+            detail_->appendPlainText("\n服务器原件：\n" + QString::fromUtf8(bytes));
+            return;
+        }
+        loadPreviewImage(this, record.value("path").toString(), local ? QString{} : record.value("data").toString(),
+                         {1040, 600}, [this, revision](const QImage &decoded, const QString &error) {
+                             if (revision != imageRevision_) return;
+                             if (decoded.isNull()) { failure("无法预览原件：" + error); return; }
+                             image_->setPreview(QPixmap::fromImage(decoded));
+                             image_->show();
+                         });
     });
     showSelected();
 }
@@ -232,7 +224,7 @@ void MemoryPanel::populate(QTreeWidget *tree, const QJsonArray &items, bool loca
 void MemoryPanel::refreshLocal() { viewModel_->refreshLocal(); }
 void MemoryPanel::refreshServer() { viewModel_->refreshServer(); }
 void MemoryPanel::showSelected() {
-
+    ++imageRevision_;
     const auto memory = selected();
     const bool exists = !memory.isEmpty();
     edit_->setEnabled(exists && localSelected());
@@ -283,6 +275,7 @@ void MemoryPanel::edit(const QJsonObject &existing, const QString &sourceId) {
         new QLabel(sourceId.isEmpty() ? "保存只影响本地。已有服务器副本不会自动更新。"
                                       : "关联原始资料，上传时会一并包含该原件。请确认这段内容确实适合作为个人记忆。");
     note->setWordWrap(true);
+    note->setTextFormat(Qt::PlainText);
     layout->addRow(note);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     layout->addRow(buttons);
@@ -298,12 +291,12 @@ void MemoryPanel::edit(const QJsonObject &existing, const QString &sourceId) {
                            {"confidence", existing.value("confidence").toDouble(1)}};
         buttons->setEnabled(false);
         viewModel_->save(memory, existing, sourceId,
-                         [dialog = QPointer<QDialog>(dialog), buttons](const QJsonValue &, const QString &error) {
+                         [dialog = QPointer<QDialog>(dialog), buttons, note](const QJsonValue &, const QString &error) {
                              if (!dialog)
                                  return;
                              buttons->setEnabled(true);
                              if (!error.isEmpty()) {
-                                 QMessageBox::warning(dialog, "保存失败", error);
+                                 note->setText("保存失败：" + error);
                                  return;
                              }
                              dialog->accept();
@@ -356,33 +349,48 @@ void MemoryPanel::previewUpload(const QJsonObject &preview) {
     layout->addWidget(text, 1);
     if (preview.contains("attachmentText"))
         text->appendPlainText("\n关联文本原件：\n" + preview.value("attachmentText").toString());
-    if (attachment.value("mimeType").toString().startsWith("image/")) {
-        QImageReader reader(attachment.value("path").toString());
-        if (reader.size().isValid())
-            reader.setScaledSize(reader.size().scaled(600, 240, Qt::KeepAspectRatio));
-        const auto decoded = reader.read();
-        if (decoded.isNull()) {
-            dialog->deleteLater();
-            failure("无法预览关联图片，上传已停止：" + reader.errorString());
-            return;
-        }
-        auto *image = new QLabel;
+    const bool needsImage = attachment.value("mimeType").toString().startsWith("image/");
+    auto *image = needsImage ? new QLabel("正在读取图片预览…") : nullptr;
+    if (image) {
         image->setAlignment(Qt::AlignCenter);
-        image->setPixmap(QPixmap::fromImage(decoded));
         layout->addWidget(image);
     }
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto *errorLabel = new QLabel;
+    errorLabel->setTextFormat(Qt::PlainText);
+    errorLabel->setWordWrap(true);
+    errorLabel->hide();
+    layout->addWidget(errorLabel);
     layout->addWidget(buttons);
     buttons->button(QDialogButtonBox::Ok)->setText("确认上传记忆与原件");
     buttons->button(QDialogButtonBox::Ok)->setAutoDefault(false);
     buttons->button(QDialogButtonBox::Cancel)->setDefault(true);
+    if (image) {
+        auto *confirm = buttons->button(QDialogButtonBox::Ok);
+        confirm->setEnabled(false);
+        loadPreviewImage(dialog, attachment.value("path").toString(), {}, {600, 240},
+                         [this, dialog, image, confirm](const QImage &decoded, const QString &error) {
+                             if (decoded.isNull()) {
+                                 failure("无法预览关联图片，上传已停止：" + error);
+                                 dialog->reject();
+                                 return;
+                             }
+                             image->setPixmap(QPixmap::fromImage(decoded));
+                             confirm->setEnabled(true);
+                         });
+    }
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, dialog, [=] {
         buttons->setEnabled(false);
         viewModel_->commitUpload(preview.value("id").toString(),
-                                 [dialog = QPointer<QDialog>(dialog)](const QJsonValue &, const QString &) {
-                                     if (dialog)
-                                         dialog->accept();
+                                 [dialog = QPointer<QDialog>(dialog), buttons, errorLabel](const QJsonValue &, const QString &error) {
+                                     if (!dialog) return;
+                                     if (error.isEmpty()) dialog->accept();
+                                     else {
+                                         errorLabel->setText(error);
+                                         errorLabel->show();
+                                         buttons->setEnabled(true);
+                                     }
                                  });
     });
     dialog->open();
@@ -406,32 +414,37 @@ void MemoryPanel::configureServer() {
     note->setWordWrap(true);
     layout->addRow(note);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    auto *errorLabel = new QLabel;
+    errorLabel->setTextFormat(Qt::PlainText);
+    errorLabel->setWordWrap(true);
+    errorLabel->hide();
+    layout->addRow(errorLabel);
     layout->addRow(buttons);
+    auto *disconnect = new QPushButton("移除本机服务器连接");
+    disconnect->setObjectName("serverDisconnectButton");
+    layout->addRow(disconnect);
+    const auto begin = [buttons, disconnect] {
+        buttons->setEnabled(false);
+        disconnect->setEnabled(false);
+    };
+    const auto finish = [dialog = QPointer<QDialog>(dialog), buttons, disconnect, errorLabel](const QJsonValue &, const QString &error) {
+        if (!dialog) return;
+        if (error.isEmpty()) dialog->accept();
+        else {
+            errorLabel->setText(error);
+            errorLabel->show();
+            buttons->setEnabled(true);
+            disconnect->setEnabled(true);
+        }
+    };
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, dialog, [=] {
-        viewModel_->configureServer(
-            url->text(), token->text(),
-            [this, dialog = QPointer<QDialog>(dialog)](const QJsonValue &, const QString &error) {
-                if (!error.isEmpty()) {
-                    failure(error);
-                    return;
-                }
-                if (dialog)
-                    dialog->accept();
-            });
+        begin();
+        viewModel_->configureServer(url->text(), token->text(), finish);
     });
-    auto *disconnect = new QPushButton("移除本机服务器连接");
-    layout->addRow(disconnect);
-    connect(disconnect, &QPushButton::clicked, dialog, [this, dialog] {
-        viewModel_->disconnectServer(
-            [this, dialog = QPointer<QDialog>(dialog)](const QJsonValue &, const QString &error) {
-                if (!error.isEmpty()) {
-                    failure(error);
-                    return;
-                }
-                if (dialog)
-                    dialog->accept();
-            });
+    connect(disconnect, &QPushButton::clicked, dialog, [this, begin, finish] {
+        begin();
+        viewModel_->disconnectServer(finish);
     });
     dialog->open();
 }
