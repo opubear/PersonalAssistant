@@ -54,9 +54,18 @@ await Promise.all([
   }),
   build({
     ...desktopRuntime,
+    entryPoints: ['apps/ai/src/api-conversation-worker.ts'],
+    outfile: 'dist/desktop/api-conversation-worker.js',
+  }),
+  build({
+    ...desktopRuntime,
     entryPoints: ['apps/capture/src/screen-frame-mcp.mjs'],
     outfile: 'dist/desktop/screen-frame-mcp.mjs',
   }),
 ]);
-await copyFile('apps/ai/src/pi-screen-mcp.mjs', 'dist/desktop/pi-screen-mcp.mjs');
+await Promise.all(
+  ['pi-screen-mcp.mjs', 'inline-agent-images.mjs'].map((file) =>
+    copyFile('apps/ai/src/' + file, 'dist/desktop/' + file),
+  ),
+);
 await buildWeb({ configFile: 'apps/web/vite.config.ts' });

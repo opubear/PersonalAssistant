@@ -126,7 +126,7 @@ MODEL_JSON_MODE=true
 
 也可以设置 `MODEL_PROVIDER=openai` 或 `MODEL_PROVIDER=deepseek`，使用对应官方端点，读取 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY`。此时可选填 `MODEL_NAME` 来覆盖默认模型。
 
-兼容接口应支持 `messages`、`store: false` 和 JSON 输出；若提供商不支持 `response_format`，设 `MODEL_JSON_MODE=false`，服务仍会严格校验返回 JSON。单批最多 25 条记录、约 70,000 字符输入，不保证任意小上下文模型都能容纳。没有配置模型、超时、拒绝、截断、格式错误或虚构证据均明确失败，不使用规则冒充 AI 输出。
+兼容接口应支持 `messages` 和 JSON 输出；选择 OpenAI 提供方时显式发送 `store: false`。若提供商不支持 `response_format`，设 `MODEL_JSON_MODE=false`，服务仍会严格校验返回 JSON。单批最多 25 条记录、约 70,000 字符输入，不保证任意小上下文模型都能容纳。没有配置模型、超时、拒绝、截断、格式错误或虚构证据均明确失败，不使用规则冒充 AI 输出。
 
 默认只在你点击“分析信息”后请求模型。来源勾选“上传后自动分析”表示允许服务端每 30 秒处理该来源的待分析数据；第一次失败后会持久暂停自动请求，修复后手动分析成功即可恢复。提取结果始终先进入待确认状态。
 

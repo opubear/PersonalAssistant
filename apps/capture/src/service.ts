@@ -16,6 +16,7 @@ import {
 } from '../../ai/src/voice-live.js';
 import { PipeWireAudioPlatform, type AudioPlatform } from './audio-platform.js';
 import { createConversation } from '../../ai/src/provider.js';
+import { agentProviders } from '../../ai/src/configuration.js';
 import { ScreenSession, screenOptions } from './screen-session.js';
 import { directScreenContext, SummaryScreenContext } from './screen-conversation.js';
 import { VoiceSession } from './voice-session.js';
@@ -75,6 +76,7 @@ export class CaptureService {
     audio: AudioPlatform = new PipeWireAudioPlatform(),
     createLive: (strategy: VoiceStrategy) => VoiceLive = (strategy) =>
       strategy === 'realtime' ? RealtimeVoice.fromEnv() : GptLive.fromEnv(),
+    private readonly makeConversation = createConversation,
   ) {
     this.voiceLog = new VoiceLog(directory);
     this.voice = new VoiceSession(
@@ -136,6 +138,8 @@ export class CaptureService {
           directory: this.directory,
           permissions: await this.platform.status(),
           configuration,
+          agentProviders,
+          readerDefaults: defaultReaderConfiguration(),
           reader,
           voice: this.voice.status(),
           screen: this.screen?.status() ?? { state: 'stopped' },
@@ -518,7 +522,7 @@ export class CaptureService {
     return this.indexer;
   }
   private makeSession(config: AgentConfiguration, group: string, primary: boolean) {
-    const session = createConversation(config, this.directory);
+    const session = this.makeConversation(config, this.directory);
     this.sessions.add(session);
     session.onClosed = () => {
       this.sessions.delete(session);
@@ -543,10 +547,10 @@ export class CaptureService {
         this.warning(error);
       }
     };
+    session.onInteractionPending = (waiting) => {
+      if (!waiting) this.cancelInteractions((value) => value.session === session);
+    };
     if (primary) {
-      session.onInteractionPending = (waiting) => {
-        if (!waiting) this.cancelInteractions((value) => value.session === session);
-      };
       session.onProgress = (text) => {
         if (group === this.generation) this.emit('progress', { text });
       };

@@ -1,4 +1,4 @@
-import { ApiConversation } from './api-conversation.js';
+import { WorkerApiConversation } from './worker-api-conversation.js';
 import { isApiProvider } from './chat-completions.js';
 import { type ManagedConversation } from './conversation.js';
 import { AgentSession } from './agent-session.js';
@@ -9,6 +9,6 @@ export function createConversation(
   directory: string,
 ): ManagedConversation {
   if (isApiProvider(config.provider))
-    return new ApiConversation(config.provider, config.basePrompt, config.model);
+    return new WorkerApiConversation(config.provider, config.basePrompt, config.model);
   return new AgentSession(config, directory);
 }

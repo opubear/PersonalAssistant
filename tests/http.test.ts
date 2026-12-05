@@ -207,7 +207,7 @@ test('compatible model integration validates JSON, evidence and completion statu
     fetcher,
   );
   assert.deepEqual(await extractor.extract([]), { memories: [] });
-  assert.equal(requestBody.store, false);
+  assert.equal('store' in requestBody, false);
   assert.equal(requestBody.model, 'local-test');
   const bad = new CompatibleExtractor(
     { baseUrl: 'http://localhost:1234/v1', model: 'bad' },

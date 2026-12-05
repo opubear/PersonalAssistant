@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
-import { readFileSync } from 'node:fs';
+import { Worker } from 'node:worker_threads';
+import { randomUUID } from 'node:crypto';
 import { type AgentConfiguration } from './configuration.js';
 import { JsonlProcess, type JsonRecord } from '../../shared/src/jsonl-process.js';
 
@@ -18,6 +19,8 @@ interface Turn {
   settled: boolean;
   signal?: AbortSignal;
   finalText?: string;
+  codexDelta?: string;
+  sent?: boolean;
   error?: Error;
   resolve(value: string): void;
   reject(error: Error): void;
@@ -30,6 +33,7 @@ export class AgentSession implements ManagedConversation {
   onDisconnect?: (error: Error) => void;
   onClosed?: () => void;
   private connection?: JsonlProcess;
+  private readonly lifetime = new AbortController();
   private sessionID?: string;
   private ready = false;
   private stopped = false;
@@ -181,11 +185,10 @@ export class AgentSession implements ManagedConversation {
       if (request.includeBasePrompt !== false) this.needsBasePrompt = false;
       return text;
     } catch (error) {
-      if (signal?.aborted) throw signal.reason;
-      connection.fail(error);
-      throw error;
+      throw signal?.aborted ? signal.reason : error;
     } finally {
       await interrupting;
+      this.cancelInteractions();
       signal?.removeEventListener('abort', cancel);
       clearTimeout(deadline);
       clearTimeout(cancellationDeadline);
@@ -206,11 +209,12 @@ export class AgentSession implements ManagedConversation {
         ? config.basePrompt + '\n\n' + request.text
         : request.text;
     if (config.provider === 'pi') {
-      const result = await connection.request({
-        type: 'prompt',
-        message: prompt,
-        images: this.inlineImages(images),
-      });
+      const result = await this.sendPrompt(
+        connection,
+        { type: 'prompt', message: prompt, images: [] },
+        images,
+        turn,
+      );
       if (result.disposition === 'handled') {
         turn.settled = true;
         throw new Error('Pi 扩展接管了提示词，没有启动本轮回复。');
@@ -227,12 +231,18 @@ export class AgentSession implements ManagedConversation {
       });
       if (typeof result.turn?.id === 'string') turn.id = result.turn.id;
     } else {
-      const result = await connection.rpc(
-        'session/prompt',
+      const result = await this.sendPrompt(
+        connection,
         {
-          sessionId: this.sessionID,
-          prompt: [{ type: 'text', text: prompt }, ...this.inlineImages(images)],
+          jsonrpc: '2.0',
+          method: 'session/prompt',
+          params: {
+            sessionId: this.sessionID,
+            prompt: [{ type: 'text', text: prompt }],
+          },
         },
+        images,
+        turn,
         600_000,
       );
       turn.settled = true;
@@ -244,6 +254,7 @@ export class AgentSession implements ManagedConversation {
   private async interruptTurn(connection: JsonlProcess, submitted: Promise<void>, turn: Turn) {
     const provider = this.configuration.provider;
     if (provider === 'dsh') {
+      if (!turn.sent) return;
       // ACP cancellation is a notification sent while session/prompt is in flight.
       await connection.send({
         jsonrpc: '2.0',
@@ -253,7 +264,12 @@ export class AgentSession implements ManagedConversation {
       return;
     }
     // Wait for prompt acceptance to avoid cancelling an idle or previous turn.
-    await submitted;
+    try {
+      await submitted;
+    } catch {
+      // A rejected submission has no accepted turn to interrupt.
+      return;
+    }
     if (turn.settled) return;
     if (provider === 'pi') {
       await connection.request({ type: 'abort' });
@@ -263,16 +279,49 @@ export class AgentSession implements ManagedConversation {
     await connection.rpc('turn/interrupt', { threadId: this.sessionID, turnId: turn.id });
   }
 
-  private inlineImages(images: AgentImage[]) {
-    return images.map((image) => ({
-      type: 'image',
-      data: readFileSync(image.path).toString('base64'),
-      mimeType: image.mimeType,
-    }));
+  private async sendPrompt(
+    connection: JsonlProcess,
+    record: JsonRecord,
+    images: AgentImage[],
+    turn: Turn,
+    timeout?: number,
+  ) {
+    const signal = turn.signal
+      ? AbortSignal.any([turn.signal, this.lifetime.signal])
+      : this.lifetime.signal;
+    signal.throwIfAborted();
+    if (!images.length) {
+      turn.sent = true;
+      return connection.request(record, timeout);
+    }
+
+    // Pi and dsh require inline Base64. Prepare the entire wire message off
+    // the audio event loop, including JSON encoding of the large strings.
+    const id = randomUUID();
+    const worker = new Worker(new URL('./inline-agent-images.mjs', import.meta.url), {
+      workerData: { record: { ...record, id }, images },
+    });
+    const encoded = Promise.withResolvers<Uint8Array>();
+    const cancel = () => encoded.reject(signal.reason);
+    signal.addEventListener('abort', cancel, { once: true });
+    worker.once('message', encoded.resolve);
+    worker.once('error', encoded.reject);
+    worker.once('exit', () => encoded.reject(new Error('图片附件准备未完成。')));
+    let payload: Uint8Array;
+    try {
+      payload = await encoded.promise;
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      await worker.terminate();
+    }
+    signal.throwIfAborted();
+    turn.sent = true;
+    return connection.requestWire(id, payload, timeout);
   }
   stop() {
     this.stopped = true;
     this.ready = false;
+    this.lifetime.abort(new Error('Agent 会话已停止。'));
     this.cancelInteractions();
     this.connection?.fail(new Error('Agent 会话已停止。'));
   }
@@ -337,14 +386,33 @@ export class AgentSession implements ManagedConversation {
     } else if (this.configuration.provider === 'codex' && params.threadId === this.sessionID) {
       const id = params.turn?.id ?? params.turnId;
       if (turn.id && id && turn.id !== id) return;
+      if (record.method === 'turn/started' && typeof id === 'string') turn.id = id;
+      if (
+        record.method === 'item/agentMessage/delta' &&
+        !turn.signal?.aborted &&
+        typeof params.delta === 'string'
+      ) {
+        turn.codexDelta = (turn.codexDelta ?? '') + params.delta;
+        if (this.reportsProgress)
+          this.onProgress?.(turn.text ? turn.text + '\n\n' + turn.codexDelta : turn.codexDelta);
+      }
       if (record.method === 'item/completed' && params.item?.type === 'agentMessage') {
-        this.append(params.item.text ?? '');
-        turn.finalText = params.item.text;
+        const text =
+          typeof params.item.text === 'string' && params.item.text.trim()
+            ? params.item.text
+            : turn.codexDelta;
+        if (text?.trim()) {
+          this.append(text);
+          turn.finalText = text;
+        }
+        turn.codexDelta = undefined;
       }
       if (record.method === 'turn/completed') {
         turn.settled = true;
-        if (params.turn?.status === 'completed') turn.resolve(turn.finalText ?? turn.text);
-        else turn.reject(new Error(params.turn?.error?.message ?? 'Codex 本轮已中断。'));
+        if (params.turn?.status === 'completed') {
+          const text = turn.codexDelta?.trim() ? turn.codexDelta : (turn.finalText ?? turn.text);
+          turn.resolve(text);
+        } else turn.reject(new Error(params.turn?.error?.message ?? 'Codex 本轮已中断。'));
       }
     } else if (
       this.configuration.provider === 'dsh' &&
@@ -464,7 +532,11 @@ export class AgentSession implements ManagedConversation {
             title: `${option.label} — ${option.description ?? ''}`,
           })),
         });
-        answers[question.id] = { answers: answer.kind === 'cancelled' ? [] : [answer.value] };
+        if (answer.kind === 'cancelled') {
+          answers[question.id] = { answers: [] };
+          break;
+        }
+        answers[question.id] = { answers: [answer.value] };
       }
       result = { answers };
     } else {

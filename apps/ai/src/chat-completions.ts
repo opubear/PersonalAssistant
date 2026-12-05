@@ -69,6 +69,8 @@ export class ModelError extends Error {
   }
 }
 
+type ChatTools = Pick<SessionMcpClient, 'declarations' | 'call'>;
+
 export class ChatCompletions {
   private readonly endpoint: string;
   readonly requestLimit?: number;
@@ -86,14 +88,20 @@ export class ChatCompletions {
     if (config.provider === 'deepseek') this.requestLimit = 48 * 1024 * 1024;
   }
 
-  encode(messages: ChatMessage[], json: boolean, mcp?: SessionMcpClient) {
+  encode(messages: ChatMessage[], json: boolean, mcp?: ChatTools, toolsExhausted = false) {
+    const providerOptions =
+      this.config.provider === 'deepseek'
+        ? { thinking: { type: 'disabled' } }
+        : this.config.provider === 'openai'
+          ? { store: false }
+          : {};
     return JSON.stringify({
       model: this.config.model,
-      ...(this.config.provider === 'deepseek'
-        ? { thinking: { type: 'disabled' } }
-        : { store: false }),
+      ...providerOptions,
       ...(json ? { response_format: { type: 'json_object' } } : {}),
-      ...(mcp ? { tools: mcp.declarations } : {}),
+      ...(mcp
+        ? { tools: mcp.declarations, ...(toolsExhausted ? { tool_choice: 'none' } : {}) }
+        : {}),
       messages,
     });
   }
@@ -102,13 +110,13 @@ export class ChatCompletions {
     messages: ChatMessage[],
     json: boolean,
     signal?: AbortSignal,
-    mcp?: SessionMcpClient,
+    mcp?: ChatTools,
   ): Promise<string> {
     // One turn can contain one call per pinned frame. Then ask for the final answer.
     let calls = 0;
     while (true) {
       const available = calls < 4 ? mcp : undefined;
-      const choice = await this.request(this.encode(messages, json, available), signal);
+      const choice = await this.request(this.encode(messages, json, mcp, !available), signal);
       const { content, tool_calls } = choice.message;
       if (choice.finish_reason === 'stop' && content?.trim()) return content;
       if (!available || choice.finish_reason !== 'tool_calls' || !tool_calls?.length)
@@ -130,7 +138,7 @@ export class ChatCompletions {
       }
       const attachments: ChatContentPart[] = [];
       let remaining = this.requestLimit
-        ? this.requestLimit - Buffer.byteLength(this.encode(messages, json, available)) - 2048
+        ? this.requestLimit - Buffer.byteLength(this.encode(messages, json, mcp, calls >= 4)) - 2048
         : Infinity;
       for (const { message, images } of results) {
         const label = {

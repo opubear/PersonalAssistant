@@ -1,9 +1,11 @@
 import { z } from 'zod';
 import { isApiProvider } from './chat-completions.js';
 
+export const agentProviders = ['codex', 'openai', 'deepseek', 'pi', 'dsh'] as const;
+
 export const configurationSchema = z
   .object({
-    provider: z.enum(['codex', 'pi', 'dsh', 'openai', 'deepseek']),
+    provider: z.enum(agentProviders),
     executable: z.string().trim().default(''),
     arguments: z.array(z.string()).default([]),
     basePrompt: z.string(),

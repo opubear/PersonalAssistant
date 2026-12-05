@@ -11,8 +11,10 @@ await Promise.all(
   [
     'main.js',
     'capture-service.js',
+    'api-conversation-worker.js',
     'screen-frame-mcp.mjs',
     'pi-screen-mcp.mjs',
+    'inline-agent-images.mjs',
   ].map((file) => copyFile(join(root, 'dist/desktop', file), join(runtime, file))),
 );
 

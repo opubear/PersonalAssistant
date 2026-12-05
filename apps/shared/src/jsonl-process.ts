@@ -71,10 +71,13 @@ export class JsonlProcess {
       );
     });
   }
-  send(record: JsonRecord): Promise<void> {
+  async send(record: JsonRecord): Promise<void> {
+    return this.write(JSON.stringify(record) + '\n');
+  }
+  private write(payload: string | Uint8Array): Promise<void> {
     if (this.failure) return Promise.reject(this.failure);
     return new Promise((resolve, reject) =>
-      this.child.stdin.write(JSON.stringify(record) + '\n', (error) => {
+      this.child.stdin.write(payload, (error) => {
         if (error) {
           this.fail(error);
           reject(error);
@@ -82,14 +85,18 @@ export class JsonlProcess {
       }),
     );
   }
-  request(record: JsonRecord, timeout = 30_000): Promise<JsonRecord> {
+  async request(record: JsonRecord, timeout?: number): Promise<JsonRecord> {
     if (this.failure) return Promise.reject(this.failure);
     const id = randomUUID();
+    return this.requestWire(id, JSON.stringify({ ...record, id }) + '\n', timeout);
+  }
+  requestWire(id: string, payload: string | Uint8Array, timeout = 30_000): Promise<JsonRecord> {
+    if (this.failure) return Promise.reject(this.failure);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.fail(new Error('子进程响应超时，已停止会话。')), timeout);
       timer.unref();
       this.pending.set(id, { resolve, reject, timer });
-      void this.send({ ...record, id }).catch((error) => this.fail(error));
+      void this.write(payload).catch((error) => this.fail(error));
     });
   }
   rpc(method: string, params: JsonRecord = {}, timeout?: number) {

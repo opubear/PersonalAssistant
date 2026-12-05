@@ -13,6 +13,9 @@ import { KnowledgeAssistant } from '../apps/capture/src/knowledge.js';
 import { CaptureService } from '../apps/capture/src/service.js';
 import { type CapturePlatform } from '../apps/capture/src/platform.js';
 import { KnowledgeStore } from '../apps/capture/src/knowledge-store.js';
+import { ChatCompletions, ModelError } from '../apps/ai/src/chat-completions.js';
+import { restoreWorkerError, serializeWorkerError } from '../apps/ai/src/api-worker-protocol.js';
+import { WorkerApiConversation } from '../apps/ai/src/worker-api-conversation.js';
 import { ApiConversation } from '../apps/ai/src/api-conversation.js';
 import { GptLive } from '../apps/ai/src/gpt-live.js';
 import {
@@ -32,6 +35,40 @@ import {
   type AudioPlatform,
   type AudioStream,
 } from '../apps/capture/src/audio-platform.js';
+
+test('worker startup gates requests, releases a failed worker, and rejects in-flight work on stop', async (t) => {
+  const keys = ['OPENAI_API_KEY', 'QIYI_OPENAI_API_KEY'];
+  const original = keys.map(key => process.env[key]);
+  t.after(() => keys.forEach((key, i) => {
+    if (original[i] === undefined) delete process.env[key];
+    else process.env[key] = original[i];
+  }));
+  for (const key of keys) delete process.env[key];
+  const failing = new WorkerApiConversation('openai', '');
+  let closed = 0;
+  failing.onClosed = () => closed++;
+  const starting = failing.start();
+  await assert.rejects(failing.respond({ text: 'early' }), /尚未就绪/);
+  await assert.rejects(starting, /OPENAI_API_KEY/);
+  assert.equal(closed, 1);
+
+  process.env.QIYI_OPENAI_API_KEY = 'offline-fixture';
+  const worker = new WorkerApiConversation('openai', '');
+  t.after(() => worker.close());
+  await worker.start();
+  const request = worker.respond({ text: 'read', images: [{ mimeType: 'image/png', path: '/nonexistent/qiyi-worker-test.png' }] });
+  worker.stop();
+  await assert.rejects(request, /已停止/);
+  await worker.close();
+});
+
+test('worker errors retain model codes across structured cloning with a non-cloneable cause', () => {
+  const original = Object.assign(new ModelError('MODEL_INCOMPLETE', '未完成'), { cause: () => {} });
+  const restored = restoreWorkerError(structuredClone(serializeWorkerError(original)));
+  assert.ok(restored instanceof ModelError);
+  assert.equal(restored.code, original.code);
+  assert.equal(restored.message, original.message);
+});
 
 test('OpenAI and DeepSeek use the same conversation interface with provider-specific requests', async () => {
   for (const provider of ['openai', 'deepseek'] as const) {
@@ -1191,6 +1228,11 @@ test('voice starts the saved Agent on demand and resolves selected, recent and l
         background = context;
       },
     }),
+    (config) => {
+      if (config.provider !== 'openai' && config.provider !== 'deepseek')
+        assert.fail('API fixture expected');
+      return new ApiConversation(config.provider, config.basePrompt, config.model);
+    },
   );
   try {
     await service.dispatch('context/set', { text: '偏好中文' });
@@ -1302,6 +1344,11 @@ test('screen voice shares the typed conversation and frame summaries, and releas
         connections.push(events);
       },
     }),
+    (config) => {
+      if (config.provider !== 'openai' && config.provider !== 'deepseek')
+        assert.fail('API fixture expected');
+      return new ApiConversation(config.provider, config.basePrompt, config.model);
+    },
   );
   try {
     await assert.rejects(service.dispatch('voice/start', { screenSessionId: 'stale' }), /先开始/);
@@ -1607,6 +1654,137 @@ test('Codex, Pi and dsh cancel the active turn, dismiss interactions and allow a
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('Codex preserves streamed text, stops prompting after cancellation and survives a rejected turn', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'qiyi-codex-turns-'));
+  const fixture = join(root, 'fake-agent.mjs');
+  await writeFile(
+    fixture,
+    `
+import readline from 'node:readline';
+const emit = record => console.log(JSON.stringify(record));
+const reply = (record, result) => emit({ id: record.id, result });
+let turn;
+const notification = (method, params) => emit({ method, params: { threadId: 't', turnId: turn, ...params } });
+function finish() {
+  notification('item/agentMessage/delta', { itemId: 'message', delta: 'retained text' });
+  notification('item/completed', { item: { id: 'message', type: 'agentMessage', text: '  ' } });
+  notification('turn/completed', { turn: { id: turn, status: 'completed' } });
+}
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const record = JSON.parse(line);
+  if (record.method === 'initialize') reply(record, {});
+  if (record.method === 'thread/start') reply(record, { thread: { id: 't', ephemeral: true } });
+  if (record.method === 'turn/start') {
+    turn = record.params.input[0].text;
+    if (turn === 'reject') {
+      emit({ id: record.id, error: { code: -32602, message: 'turn rejected' } });
+      continue;
+    }
+    reply(record, { turn: { id: turn } });
+    if (turn === 'cancel') {
+      emit({ id: 'questions', method: 'item/tool/requestUserInput', params: { questions: [
+        { id: 'one', question: 'first' }, { id: 'two', question: 'second' },
+      ] } });
+    } else if (turn === 'exit') {
+      process.exit(6);
+    } else {
+      finish();
+    }
+  }
+  if (record.id === 'questions') {
+    if (!Array.isArray(record.result.answers.one.answers) ||
+        record.result.answers.one.answers.length || 'two' in record.result.answers) process.exit(7);
+    finish();
+  }
+}
+`,
+  );
+  const session = new AgentSession(
+    {
+      provider: 'codex',
+      executable: process.execPath,
+      arguments: [fixture],
+      basePrompt: '',
+    },
+    root,
+  );
+  const progress: string[] = [];
+  const questions: string[] = [];
+  const disconnects: Error[] = [];
+  session.onProgress = (part) => progress.push(part);
+  session.onInteraction = (question, answer) => {
+    questions.push(question.detail);
+    answer({ kind: 'cancelled' });
+  };
+  session.onDisconnect = (error) => disconnects.push(error);
+  try {
+    await session.start();
+    await assert.rejects(session.respond({ text: 'reject' }), /turn rejected/);
+    assert.equal(disconnects.length, 0);
+    assert.equal(await session.respond({ text: 'cancel' }), 'retained text');
+    assert.deepEqual(questions, ['first']);
+    assert.ok(progress.includes('retained text'));
+    assert.equal(await session.respond({ text: 'new' }), 'retained text');
+    await assert.rejects(session.respond({ text: 'exit' }), /子进程已退出/);
+    assert.equal(disconnects.length, 1);
+    await assert.rejects(session.respond({ text: 'after exit' }), /尚未就绪/);
+  } finally {
+    await session.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('strict compatible chat endpoints accept the final request after the tool budget', async () => {
+  const declarations = [{ type: 'function' as const, function: { name: 'frame', parameters: {} } }];
+  let requests = 0;
+  let executed = 0;
+  const model = new ChatCompletions(
+    { baseUrl: 'http://127.0.0.1:1234/v1', model: 'fixture' },
+    async (_url, options) => {
+      requests++;
+      const body = JSON.parse(String(options?.body));
+      assert.equal('store' in body, false);
+      assert.equal('thinking' in body, false);
+      assert.deepEqual(body.tools, declarations);
+      if (requests === 1) {
+        const tool_calls = Array.from({ length: 5 }, (_, index) => ({
+          id: `call-${index}`,
+          type: 'function',
+          function: { name: 'frame', arguments: '{}' },
+        }));
+        return Response.json({
+          choices: [
+            {
+              finish_reason: 'tool_calls',
+              message: { content: null, tool_calls },
+            },
+          ],
+        });
+      }
+      assert.equal(body.tool_choice, 'none');
+      const results = body.messages.filter(({ role }: { role: string }) => role === 'tool');
+      assert.deepEqual(
+        results.map((item: { tool_call_id: string }) => item.tool_call_id),
+        ['call-0', 'call-1', 'call-2', 'call-3', 'call-4'],
+      );
+      assert.match(results[4].content, /上限/);
+      return modelReply('final text');
+    },
+  );
+  assert.equal(
+    await model.complete([{ role: 'user', content: 'fixture' }], false, undefined, {
+      declarations,
+      async call() {
+        executed++;
+        return { text: 'fixture result', images: [] };
+      },
+    }),
+    'final text',
+  );
+  assert.equal(requests, 2);
+  assert.equal(executed, 4);
 });
 
 test('PipeWire checks the linked output device route behind a Bluetooth loopback', () => {

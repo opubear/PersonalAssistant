@@ -1,4 +1,5 @@
 import { readFile, stat } from 'node:fs/promises';
+import { apiSupportsImages } from './api-image-support.js';
 import {
   ChatCompletions,
   providerModel,
@@ -37,25 +38,27 @@ export class ApiConversation implements ManagedConversation {
     private readonly env = process.env,
     private readonly fetcher: typeof fetch = fetch,
   ) {
-    const selected =
-      model ?? env[provider === 'openai' ? 'QIYI_OPENAI_MODEL' : 'QIYI_DEEPSEEK_MODEL']?.trim();
-    this.supportsImages =
-      provider === 'openai' ||
-      !selected ||
-      ['deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'].includes(selected);
+    this.supportsImages = apiSupportsImages(provider, model, env);
   }
 
   async start(mcp?: StdioMcpServer) {
     this.lifetime.signal.throwIfAborted();
-    if (this.client) throw new Error('此 Agent 会话已经启动。');
-    this.client = new ChatCompletions(
+    if (this.client || this.mcp) throw new Error('此 Agent 会话已经启动。');
+    const client = new ChatCompletions(
       providerModel(this.provider, this.model, this.env),
       this.fetcher,
     );
     if (mcp && this.supportsImages) {
       this.mcp = new SessionMcpClient();
-      await this.mcp.start(mcp, this.lifetime.signal);
+      try {
+        await this.mcp.start(mcp, this.lifetime.signal);
+        this.lifetime.signal.throwIfAborted();
+      } catch (error) {
+        await this.close();
+        throw error;
+      }
     }
+    this.client = client;
   }
 
   async respond(prompt: AgentPrompt) {
