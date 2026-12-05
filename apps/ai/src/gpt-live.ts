@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
-import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { GptLiveTranscript } from './gpt-live-transcript.js';
 import {
+  rememberVoiceId,
   voiceInput,
   voiceInstructions,
   type VoiceBackground,
@@ -14,6 +15,9 @@ import {
   connectVoiceSocket,
   voiceAudioBackpressureBytes,
   voiceApiKey,
+  voiceSocketClosing,
+  VoiceTransportInterrupted,
+  voiceTransportClosed,
   type ConnectVoiceSocket,
   type VoiceSocket,
 } from './voice-websocket.js';
@@ -25,13 +29,15 @@ const delegationSchema = z.object({
   delegation: z.object({ id: z.string().min(1), target: z.string() }),
 });
 const transcriptSchema = z.object({ delta: z.string(), start_ms: z.number(), end_ms: z.number() });
-const transcriptGraceMs = 250;
-const recentSpeechMs = 5000;
 const liveErrorSchema = z.object({
+  type: z.string().optional().nullable(),
   code: z.string().optional().nullable(),
   client_event_id: z.string().optional().nullable(),
 });
 const pendingDelegationLimit = 4;
+// Primary WebSocket PCM has no timestamps. Bound the tail we discard if the
+// next assistant caption is late or absent, so an interruption cannot mute a call.
+const interruptionTailMs = 350;
 
 function spokenResult(result: string) {
   const text = result.trim() || '后台没有返回结果。';
@@ -56,12 +62,17 @@ export class GptLive implements VoiceLive {
   private startup?: PromiseWithResolvers<void>;
   private readonly closed = Promise.withResolvers<void>();
   private timer?: NodeJS.Timeout;
-  private history: (VoiceTranscript & { start: number; end: number })[] = [];
-  private dispatchedUserEnd = -Infinity;
+  private readonly transcript = new GptLiveTranscript();
   private readonly delegationLifetime = new AbortController();
   private readonly delegationIds = new Set<string>();
   private readonly pendingDelegations = new Set<string>();
   private readonly commentaryEvents = new Set<string>();
+  private replyCaptionStartMs?: number;
+  private lastInterruptionMs = -Infinity;
+  private lastAudioAt = -Infinity;
+  private inputResumed = false;
+  private discardAudioUntil = -Infinity;
+  private lastInputRateWarning = -Infinity;
 
   constructor(
     private readonly config: { apiKey: string; model?: string; voice?: string },
@@ -123,14 +134,20 @@ export class GptLive implements VoiceLive {
         if (typeof event.data !== 'string' || event.data.length > 2 * 1024 * 1024)
           throw new Error('GPT-Live 返回了无效事件。');
         this.receive(recordSchema.parse(JSON.parse(event.data)));
-      } catch {
-        this.finish(new Error('处理 GPT-Live 事件失败。'));
+      } catch (error) {
+        const kind =
+          error instanceof SyntaxError ? 'json' : error instanceof z.ZodError ? 'schema' : 'event';
+        this.events?.protocolError?.(kind);
+        this.finish(new Error('处理 GPT-Live 事件失败。', { cause: error }));
       }
     });
-    socket.addEventListener('error', () =>
-      this.finish(new Error('GPT-Live 连接失败，请检查网络、API 密钥和模型权限。')),
+    socket.addEventListener('error', () => {
+      if (this.state === 'connecting')
+        this.finish(new Error('GPT-Live 连接失败，请检查网络、API 密钥和模型权限。'));
+    });
+    socket.addEventListener('close', (event) =>
+      this.finish(voiceTransportClosed(event, 'GPT-Live 连接已断开。')),
     );
-    socket.addEventListener('close', () => this.finish(new Error('GPT-Live 连接已断开。')));
     return startup.promise;
   }
 
@@ -142,8 +159,14 @@ export class GptLive implements VoiceLive {
     return this.send({ type: 'session.input_audio.append', audio: pcm.toString('base64') });
   }
 
-  close() {
-    if (this.state === 'ready') {
+  inputResumedDuringReply() {
+    this.inputResumed = true;
+  }
+
+  close(discard = false) {
+    if (discard) {
+      this.finish();
+    } else if (this.state === 'ready') {
       this.state = 'closing';
       this.delegationLifetime.abort();
       this.timer = setTimeout(() => this.finish(), 3000);
@@ -156,6 +179,7 @@ export class GptLive implements VoiceLive {
 
   private send(event: Record<string, unknown>) {
     const socket = this.socket;
+    if (this.state === 'ready' && voiceSocketClosing(socket)) return false;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       this.finish(new Error('GPT-Live 连接已断开。'));
       return false;
@@ -181,14 +205,38 @@ export class GptLive implements VoiceLive {
     }
     if (event.type === 'error') {
       const parsed = liveErrorSchema.safeParse(event.error);
-      const code = parsed.success ? parsed.data.code : undefined;
+      const rawCode = parsed.success ? parsed.data.code : undefined;
+      const rawType = parsed.success ? parsed.data.type : undefined;
+      const code = rawCode && /^[a-z][a-z0-9_]{0,79}$/.test(rawCode) ? rawCode : null;
+      const category = rawType && /^[a-z][a-z0-9_]{0,79}$/.test(rawType) ? rawType : 'unknown';
+      if (code === 'input_audio_rate_limit_exceeded' && this.state === 'ready') {
+        // The provider drops this append and keeps processing the session.
+        const now = performance.now();
+        if (now - this.lastInputRateWarning >= 5000) {
+          this.lastInputRateWarning = now;
+          this.events?.providerError?.(category, code);
+          this.events?.warning?.(new Error('部分语音发送过快，服务端已跳过。请重说刚才那一句。'));
+        }
+        return;
+      }
+      this.events?.providerError?.(category, code);
       const correlation =
         event.client_event_id ?? (parsed.success ? parsed.data.client_event_id : undefined);
-      const detail = code && /^[\w-]{1,80}$/.test(code) ? `（${code}）` : '';
+      const label = code ?? (category === 'unknown' ? null : category);
+      const detail = label ? `（${label}）` : '';
       if (typeof correlation === 'string' && this.commentaryEvents.delete(correlation)) {
         this.events?.warning?.(new Error(`GPT-Live 未能播报本次问答结果${detail}，可在界面查看。`));
+      } else if (
+        category === 'server_error' &&
+        (!code || code === 'server_error' || code === 'internal_error')
+      ) {
+        this.finish(
+          new VoiceTransportInterrupted(`GPT-Live 服务暂时出错${detail}，请稍后重说这一句。`),
+        );
       } else {
-        this.finish(new Error(`GPT-Live 拒绝了请求${detail}。`));
+        this.finish(
+          new Error(`GPT-Live 拒绝了请求${detail}。${!label ? '服务端未提供错误分类。' : ''}`),
+        );
       }
       return;
     }
@@ -204,6 +252,9 @@ export class GptLive implements VoiceLive {
       case 'session.output_audio.delta': {
         const data = Buffer.from(z.base64().parse(event.delta), 'base64');
         if (data.length % 2) throw new Error('无效的 GPT-Live 音频。');
+        if (performance.now() < this.discardAudioUntil || !data.some((byte) => byte !== 0)) break;
+        this.lastAudioAt = performance.now();
+        this.events?.replyActivity?.();
         this.events?.audio(data);
         break;
       }
@@ -211,10 +262,38 @@ export class GptLive implements VoiceLive {
       case 'session.output_transcript.delta': {
         const fragment = transcriptSchema.parse(event);
         const role = event.type === 'session.input_transcript.delta' ? 'user' : 'assistant';
-        const text = fragment.delta.slice(-2048);
-        this.history.push({ role, start: fragment.start_ms, end: fragment.end_ms, text });
-        if (this.history.length > 120) this.history.shift();
-        this.events?.transcript?.({ role, text });
+        this.transcript.append({
+          role,
+          start: fragment.start_ms,
+          end: fragment.end_ms,
+          text: fragment.delta,
+        });
+        if (fragment.delta.trim()) {
+          if (role === 'assistant') {
+            if (fragment.start_ms < this.lastInterruptionMs) break;
+            this.replyCaptionStartMs ??= fragment.start_ms;
+            this.discardAudioUntil = -Infinity;
+            this.events?.replyActivity?.();
+          } else if (
+            this.inputResumed &&
+            fragment.start_ms >= this.lastInterruptionMs &&
+            (this.replyCaptionStartMs !== undefined
+              ? fragment.start_ms >= this.replyCaptionStartMs
+              : Number.isFinite(this.lastAudioAt))
+          ) {
+            // A newer caller caption confirms speech. Microphone activity alone
+            // can be room noise or speaker bleed and must not cut the connection.
+            this.lastInterruptionMs = fragment.end_ms;
+            this.inputResumed = false;
+            const queuedMs = this.events?.interruptAudio?.() ?? 0;
+            const now = performance.now();
+            if (queuedMs > 0 || now - this.lastAudioAt < interruptionTailMs)
+              this.discardAudioUntil = now + interruptionTailMs;
+            this.replyCaptionStartMs = undefined;
+            this.lastAudioAt = -Infinity;
+          }
+        }
+        this.events?.transcript?.({ role, text: fragment.delta.slice(-2048) });
         break;
       }
       case 'session.commentary.appended':
@@ -223,15 +302,19 @@ export class GptLive implements VoiceLive {
         break;
       case 'session.delegation.created': {
         const { delegation, offset_ms } = delegationSchema.parse(event);
-        if (delegation.target === 'client' && !this.delegationIds.has(delegation.id)) {
-          this.delegationIds.add(delegation.id);
+        if (delegation.target === 'client' && rememberVoiceId(this.delegationIds, delegation.id)) {
           if (this.pendingDelegations.size >= pendingDelegationLimit) {
-            this.reportDelegation(delegation.id, '后台仍在处理之前的问题，请稍后再试。');
+            // A rejected question still ends its turn. A later request needs new user input.
+            this.transcript.markBoundary(offset_ms);
+            this.reportDelegation(delegation.id, '后台仍在处理之前的问题，请稍后再说一遍问题。');
           } else {
             this.pendingDelegations.add(delegation.id);
-            void this.delegate(delegation.id, offset_ms).finally(() =>
-              this.pendingDelegations.delete(delegation.id),
-            );
+            if (this.pendingDelegations.size === 1) this.events?.busy?.(true);
+            void this.delegate(delegation.id, offset_ms).finally(() => {
+              this.pendingDelegations.delete(delegation.id);
+              if (this.state === 'ready' && this.pendingDelegations.size === 0)
+                this.events?.busy?.(false);
+            });
           }
         }
         break;
@@ -243,37 +326,10 @@ export class GptLive implements VoiceLive {
     const { signal } = this.delegationLifetime;
     let result = '后台暂时无法处理这个问题。';
     try {
-      // Delegations contain a timeline position, not the task text. Transcript
-      // fragments can arrive afterwards or interleave with assistant speech.
-      await delay(transcriptGraceMs, undefined, { signal });
-      const fragments = this.history
-        .filter(({ start }) => start <= time)
-        .sort((a, b) => a.start - b.start);
-      const latestUserEnd = fragments.reduce(
-        (latest, { role, end, text }) =>
-          role === 'user' && text.trim() ? Math.max(latest, end) : latest,
-        -Infinity,
-      );
-      if (latestUserEnd >= time - recentSpeechMs && latestUserEnd > this.dispatchedUserEnd) {
-        this.dispatchedUserEnd = latestUserEnd;
-        const history: (VoiceTranscript & { end: number })[] = [];
-        const byRole: Partial<Record<VoiceTranscript['role'], (typeof history)[number]>> = {};
-        for (const { role, start, end, text } of fragments) {
-          const last = byRole[role];
-          if (last?.role === role && start <= last.end + 1000) {
-            last.text += text;
-            last.end = Math.max(last.end, end);
-          } else {
-            const utterance = { role, text, end };
-            history.push(utterance);
-            byRole[role] = utterance;
-          }
-        }
-        if (this.events?.delegate)
-          result = await this.events.delegate(
-            history.map(({ role, text }) => ({ role, text })),
-            signal,
-          );
+      const history = await this.transcript.collect(time, signal);
+      signal.throwIfAborted();
+      if (history.length) {
+        if (this.events?.delegate) result = await this.events.delegate(history, signal);
       } else {
         result = '没有收到本次请求的用户语音转写，请用户再说一遍问题。';
       }
@@ -286,15 +342,16 @@ export class GptLive implements VoiceLive {
   private reportDelegation(id: string, result: string) {
     if (this.state !== 'ready') return;
     const eventId = randomUUID();
-    this.commentaryEvents.add(eventId);
-    if (this.commentaryEvents.size > 64)
-      this.commentaryEvents.delete(this.commentaryEvents.values().next().value!);
-    this.send({
-      type: 'session.commentary.append',
-      event_id: eventId,
-      delegation_id: id,
-      content: spokenResult(result),
-    });
+    rememberVoiceId(this.commentaryEvents, eventId, 64);
+    if (
+      this.send({
+        type: 'session.commentary.append',
+        event_id: eventId,
+        delegation_id: id,
+        content: spokenResult(result),
+      })
+    )
+      this.events?.replyActivity?.();
   }
 
   private finish(error?: Error) {
@@ -303,7 +360,7 @@ export class GptLive implements VoiceLive {
     this.state = 'closed';
     clearTimeout(this.timer);
     this.delegationLifetime.abort();
-    this.history = [];
+    this.transcript.clear();
     this.delegationIds.clear();
     this.pendingDelegations.clear();
     this.commentaryEvents.clear();

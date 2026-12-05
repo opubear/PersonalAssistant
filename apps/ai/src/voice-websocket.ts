@@ -17,6 +17,19 @@ export const connectVoiceSocket: ConnectVoiceSocket = (url, apiKey) => {
   return new NodeWebSocket(url, { headers: { Authorization: `Bearer ${apiKey}` } });
 };
 
+export class VoiceTransportInterrupted extends Error {}
+
+// Once a session is ready, its close event supplies the code that decides whether to retry.
+export function voiceSocketClosing(socket: VoiceSocket | undefined) {
+  return socket?.readyState === WebSocket.CLOSING || socket?.readyState === WebSocket.CLOSED;
+}
+
+export function voiceTransportClosed(event: CloseEvent, message: string): Error {
+  return [1006, 1011, 1012, 1013].includes(event.code)
+    ? new VoiceTransportInterrupted(message)
+    : new Error(message);
+}
+
 export function voiceApiKey(env: NodeJS.ProcessEnv) {
   const key = env.QIYI_OPENAI_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
   if (!key) throw new Error('开启语音需要配置 OPENAI_API_KEY。');

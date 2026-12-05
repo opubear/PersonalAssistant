@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { Writable } from 'node:stream';
 import test from 'node:test';
+import { AudioDeviceInterrupted } from '../apps/capture/src/audio-platform.js';
 import { PipeWirePlaybackQueue } from '../apps/capture/src/pipewire-playback-queue.js';
 import type { VoiceDiagnostic } from '../apps/capture/src/voice-log.js';
 
@@ -11,7 +12,7 @@ const limit = 16 * bytesPerSecond;
 
 function playbackFixture() {
   const played: Buffer[] = [];
-  const failures: string[] = [];
+  const failures: Error[] = [];
   const events = new Map<string, NonNullable<Parameters<VoiceDiagnostic>[1]>>();
   let pending: { data: Buffer; done: (error?: Error) => void } | undefined;
   const sink = new Writable({
@@ -25,7 +26,7 @@ function playbackFixture() {
   const queue = new PipeWirePlaybackQueue(
     rate,
     sink,
-    (error) => failures.push(error.message),
+    (error) => failures.push(error),
     (event, fields) => events.set(event, fields ?? {}),
   );
   // The sink controls when each write finishes, including partial device reads.
@@ -76,7 +77,7 @@ for (const emitFirst of [false, true]) {
   test(`a broken pipe reports one write failure with error event first = ${emitFirst}`, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const { queue, consume, rejectWrite, sink, events, failures } = playbackFixture();
-    const error = new Error('EPIPE');
+    const error = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
     const emitted = new Promise<void>((resolve) => sink.once('close', resolve));
     const write = t.mock.method(sink, 'write');
     queue.play(Buffer.alloc(9000));
@@ -85,7 +86,9 @@ for (const emitFirst of [false, true]) {
     rejectWrite(error);
     await emitted;
     assert.equal(failures.length, 1);
-    assert.match(failures[0]!, /pw-play 音频管道/);
+    assert.ok(failures[0] instanceof AudioDeviceInterrupted);
+    assert.match(failures[0].message, /pw-play 音频管道/);
+    assert.equal(failures[0].cause, error);
     assert.equal(queue.pendingMs, 0);
     const stats = events.get('pipewire.playback_write_failed')!;
     assert.equal(stats.receivedBytes, 9000);
@@ -96,6 +99,21 @@ for (const emitFirst of [false, true]) {
     assert.equal(write.mock.callCount(), 2);
     assert.equal(failures.length, 1);
     assert.equal(events.has('pipewire.playback_stalled'), false);
+  });
+}
+
+for (const [code, recoverable] of [
+  ['ECONNRESET', true],
+  ['ERR_STREAM_DESTROYED', true],
+  ['EINVAL', false],
+] as const) {
+  test(`playback write error ${code} is recoverable = ${recoverable}`, () => {
+    const { sink, failures } = playbackFixture();
+    const cause = Object.assign(new Error('write failed'), { code });
+    sink.emit('error', cause);
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0] instanceof AudioDeviceInterrupted, recoverable);
+    assert.equal(failures[0]!.cause, cause);
   });
 }
 
@@ -158,10 +176,11 @@ test('only a completed write renews the stall timeout, including after arrivals 
   t.mock.timers.tick(4900);
   queue.play(Buffer.alloc(1000));
   t.mock.timers.tick(99);
-  assert.deepEqual(failures, []);
+  assert.equal(failures.length, 0);
   t.mock.timers.tick(1);
   assert.equal(failures.length, 1);
-  assert.match(failures[0]!, /播放管道.*5 秒/);
+  assert.equal(failures[0] instanceof AudioDeviceInterrupted, false);
+  assert.match(failures[0]!.message, /播放管道.*5 秒/);
   assert.deepEqual(events.get('pipewire.playback_stalled'), {
     receivedBytes: 51_000,
     prerollBytes: preroll.length,
@@ -177,9 +196,10 @@ test('the byte cap includes the in-flight write and rejects an overflowing chunk
   const { queue, events, failures } = playbackFixture();
   queue.play(Buffer.alloc(limit - preroll.length));
   assert.equal(queue.pendingMs, 16_000);
-  assert.deepEqual(failures, []);
+  assert.equal(failures.length, 0);
   queue.play(Buffer.alloc(2));
-  assert.match(failures[0]!, /16 秒缓冲上限/);
+  assert.equal(failures[0] instanceof AudioDeviceInterrupted, false);
+  assert.match(failures[0]!.message, /16 秒缓冲上限/);
   assert.deepEqual(events.get('pipewire.playback_overflow'), {
     receivedBytes: limit - preroll.length + 2,
     prerollBytes: preroll.length,

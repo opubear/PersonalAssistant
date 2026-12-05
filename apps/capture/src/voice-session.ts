@@ -4,7 +4,8 @@ import {
   type VoiceStrategy,
   type VoiceTranscript,
 } from '../../ai/src/voice-live.js';
-import { type AudioPlatform, type AudioStream } from './audio-platform.js';
+import { VoiceTransportInterrupted } from '../../ai/src/voice-websocket.js';
+import { AudioDeviceInterrupted, type AudioPlatform, type AudioStream } from './audio-platform.js';
 import { RealtimeAudioBuffer } from './realtime-audio-buffer.js';
 import {
   audioFrameMs,
@@ -17,6 +18,7 @@ import { defaultVoiceSettings, type VoiceSettings } from './voice-settings.js';
 import { type VoiceDiagnostic } from './voice-log.js';
 
 const audioStallTimeoutMs = 5000;
+const recoveryWindowMs = 30_000;
 const replyAudioStatusMs = 200;
 const progressOrder = {
   waitingForSpeech: 0,
@@ -40,7 +42,10 @@ interface LiveConnection {
   live: VoiceLive;
   connected: boolean;
   progress: VoiceProgress;
+  turn: number;
   pendingReply?: PendingReply;
+  unrecognizedSince?: number;
+  continuousInput?: boolean;
   replyAudio?: { samples: number; peak: number };
   outputSilenced?: boolean;
   replyAudioStatus?: NodeJS.Timeout;
@@ -51,6 +56,7 @@ interface LiveConnection {
   audioBlockedSince?: number;
   delegates: number;
   responding: boolean;
+  lastReplyActivity?: number;
 }
 
 interface VoiceRun {
@@ -70,6 +76,9 @@ interface VoiceRun {
   gate?: SpeechGate;
   opening?: Promise<AudioStream>;
   stream?: AudioStream;
+  lastAudioRecovery?: number;
+  lastCloudRecovery?: number;
+  recoveringAudio: boolean;
   cloud?: LiveConnection;
   stop?: Promise<void>;
 }
@@ -120,6 +129,7 @@ export class VoiceSession {
       state: this.state,
       cloudState: cloud?.connected ? 'active' : 'disconnect',
       ...(cloud?.connected ? { progress: cloud.progress } : {}),
+      ...(cloud?.connected && cloud.continuousInput ? { continuousInput: true } : {}),
       ...(replyAudio ? { replyAudio } : {}),
       ...(cloud?.connected && cloud.outputSilenced ? { outputSilenced: true } : {}),
       ...(this.run ? { strategy: this.run.strategy } : {}),
@@ -154,6 +164,7 @@ export class VoiceSession {
       silence: Buffer.alloc(rate / 25),
       input: new RealtimeAudioBuffer(),
       history: [],
+      recoveringAudio: false,
     };
     const { signal } = run.lifetime;
     this.run = run;
@@ -173,21 +184,7 @@ export class VoiceSession {
         run.gate.close();
         signal.throwIfAborted();
       }
-      run.opening = this.audio.open(
-        rate,
-        (pcm) => this.receiveAudio(run, pcm),
-        (error) => this.fail(run, error, 'audio-device'),
-        signal,
-        run.diagnostic,
-        (silenced) => {
-          const cloud = run.cloud;
-          if (!cloud?.connected || !this.active(run, cloud) || !!cloud.outputSilenced === silenced)
-            return;
-          cloud.outputSilenced = silenced;
-          this.emit('voiceState', this.status());
-        },
-      );
-      run.stream = await run.opening;
+      await this.openAudio(run);
       signal.throwIfAborted();
       this.setState('waiting');
       this.connectIfNeeded(run);
@@ -205,15 +202,112 @@ export class VoiceSession {
     return this.status();
   }
 
+  private async openAudio(run: VoiceRun) {
+    let opened = false;
+    let openingError: Error | undefined;
+    const opening = this.audio.open(
+      run.rate,
+      (pcm) => this.receiveAudio(run, pcm),
+      (error) => {
+        if (opened) this.onAudioFailure(run, error);
+        else openingError ??= error;
+      },
+      run.lifetime.signal,
+      run.diagnostic,
+      (silenced) => {
+        const cloud = run.cloud;
+        if (!cloud?.connected || !this.active(run, cloud) || !!cloud.outputSilenced === silenced)
+          return;
+        cloud.outputSilenced = silenced;
+        this.emit('voiceState', this.status());
+      },
+    );
+    run.opening = opening;
+    run.stream = await opening;
+    if (openingError) throw openingError;
+    opened = true;
+  }
+
+  private onAudioFailure(run: VoiceRun, error: Error) {
+    if (run.lifetime.signal.aborted) return;
+    const now = performance.now();
+    if (
+      !run.stream ||
+      run.recoveringAudio ||
+      !(error instanceof AudioDeviceInterrupted) ||
+      now - (run.lastAudioRecovery ?? -Infinity) < recoveryWindowMs
+    ) {
+      this.fail(run, error, 'audio-device');
+      return;
+    }
+    run.lastAudioRecovery = now;
+    run.recoveringAudio = true;
+    run.diagnostic?.('voice.audio_recovering');
+    this.emit('warning', { message: '音频设备已断开，正在重新打开默认麦克风和扬声器。' });
+    void this.recoverAudio(run).catch((cause: unknown) => {
+      this.fail(
+        run,
+        new Error('无法恢复音频。请检查默认麦克风和扬声器后重新开启语音。', { cause }),
+        'audio-recovery',
+      );
+    });
+  }
+
+  private async recoverAudio(run: VoiceRun) {
+    const closingAudio = run.stream?.close();
+    run.stream = undefined;
+    run.input.clear();
+    run.gate?.reset();
+    this.setState('connecting');
+    await Promise.all([closingAudio, run.cloud && this.closeCloud(run, run.cloud, 'device-lost')]);
+    run.lifetime.signal.throwIfAborted();
+    await this.openAudio(run);
+    run.lifetime.signal.throwIfAborted();
+    run.recoveringAudio = false;
+    run.diagnostic?.('voice.audio_recovered');
+    this.setState('waiting');
+    this.connectIfNeeded(run);
+  }
+
   private receiveAudio(run: VoiceRun, pcm: Buffer) {
     if (run.lifetime.signal.aborted) return;
-    run.input.push(run.gate!.push(pcm), performance.now());
+    const gate = run.gate!;
+    const wasSpeaking = gate.speaking;
+    const audio = gate.push(pcm);
+    const cloud = run.cloud;
+    if (gate.speaking && (!cloud?.connected || cloud.closing)) run.input.retainForConnection();
+    run.input.push(audio, performance.now());
+    if (wasSpeaking !== gate.speaking && cloud && this.active(run, cloud)) {
+      if (!gate.speaking && cloud.continuousInput) {
+        cloud.continuousInput = false;
+        this.emit('voiceState', this.status());
+      }
+      if (gate.speaking && (run.strategy !== 'gpt-live' || cloud.progress === 'waitingForSpeech')) {
+        this.beginTurn(cloud);
+      } else if (gate.speaking && cloud.lastReplyActivity !== undefined) {
+        cloud.live.inputResumedDuringReply?.();
+      }
+    }
     this.connectIfNeeded(run);
+  }
+
+  private beginTurn(cloud: LiveConnection) {
+    cloud.turn++;
+    cloud.pendingReply = undefined;
+    cloud.unrecognizedSince = undefined;
+    cloud.continuousInput = false;
+    cloud.progress = 'waitingForSpeech';
+    cloud.replyAudio = undefined;
+    cloud.lastReplyActivity = undefined;
+    clearTimeout(cloud.replyAudioStatus);
+    cloud.replyAudioStatus = undefined;
+    if (cloud.connected) this.emit('voiceState', this.status());
   }
 
   private connectIfNeeded(run: VoiceRun) {
     if (
       !run.stream ||
+      run.recoveringAudio ||
       run.cloud ||
       run.lifetime.signal.aborted ||
       !run.input.hasAudio(performance.now())
@@ -229,6 +323,7 @@ export class VoiceSession {
         live,
         connected: false,
         progress: 'waitingForSpeech',
+        turn: run.gate?.speaking ? 1 : 0,
         lastActivity: performance.now(),
         playbackUntil: 0,
         delegates: 0,
@@ -246,7 +341,7 @@ export class VoiceSession {
         () => {
           if (!this.active(run, cloud)) return;
           const now = performance.now();
-          run.input.discardLeadingSilence(now);
+          run.input.prepareUpload(now);
           cloud.connected = true;
           cloud.lastActivity = now;
           run.diagnostic?.('cloud.ready', {
@@ -276,8 +371,9 @@ export class VoiceSession {
     prior: VoiceTranscript[],
   ): VoiceLiveEvents {
     let last: VoiceTranscript | undefined;
+    let transcriptTurn = cloud.turn;
     return {
-      audio: (pcm) => {
+      audio: (pcm, onQueued) => {
         if (!this.active(run, cloud)) return;
         // GPT-Live can emit idle silence. Realtime chunks identify a particular
         // response item, so keep its silence to preserve truncation timing.
@@ -297,6 +393,7 @@ export class VoiceSession {
         const now = performance.now();
         cloud.lastActivity = now;
         const playback = run.stream?.play(pcm);
+        onQueued?.(playback?.prerollMs ?? 0);
         cloud.playbackUntil =
           Math.max(cloud.playbackUntil, now) +
           (pcm.length * 500) / run.rate +
@@ -305,11 +402,12 @@ export class VoiceSession {
           this.reportReplyAudio(run, cloud, pcm.length / 2, peak);
       },
       interruptAudio: () => {
-        if (!this.active(run, cloud) || !run.stream?.discardPlayback) return 0;
+        if (!this.active(run, cloud)) return 0;
         const now = performance.now();
         const remaining = Math.max(0, observePlaybackEnd(cloud, run.stream, now) - now);
-        if (remaining > 0) run.stream.discardPlayback();
+        if (remaining > 0) run.stream?.discardPlayback?.();
         cloud.playbackUntil = 0;
+        if (run.strategy === 'gpt-live') this.beginTurn(cloud);
         return remaining;
       },
       busy: (responding) => {
@@ -317,9 +415,16 @@ export class VoiceSession {
         cloud.responding = responding;
         cloud.lastActivity = performance.now();
       },
+      replyActivity: () => {
+        if (this.active(run, cloud)) cloud.lastReplyActivity = performance.now();
+      },
       transcript: ({ role, text }) => {
         if (!this.active(run, cloud) || !text) return;
         cloud.lastActivity = performance.now();
+        if (transcriptTurn !== cloud.turn) {
+          transcriptTurn = cloud.turn;
+          last = undefined;
+        }
         if (last?.role === role) last.text = (last.text + text).slice(-1000);
         else {
           last = { role, text: text.slice(-1000) };
@@ -328,7 +433,10 @@ export class VoiceSession {
         if (run.history.length > 8) run.history.shift();
         if (text.trim()) {
           const progress = role === 'user' ? 'inputRecognized' : 'replyTranscribed';
-          if (cloud.pendingReply && progressOrder[progress] > progressOrder[cloud.pendingReply])
+          if (
+            (cloud.pendingReply && progressOrder[progress] > progressOrder[cloud.pendingReply]) ||
+            (!cloud.pendingReply && role === 'user' && cloud.progress !== 'replyAudioReceived')
+          )
             cloud.pendingReply = progress;
           this.reportProgress(cloud, progress);
         }
@@ -356,6 +464,14 @@ export class VoiceSession {
           cloud.lastActivity = performance.now();
         }
       },
+      protocolError: (kind) => {
+        if (this.active(run, cloud))
+          run.diagnostic?.('cloud.protocol_error', { connection: cloud.index, kind });
+      },
+      providerError: (category, code) => {
+        if (this.active(run, cloud))
+          run.diagnostic?.('cloud.provider_error', { connection: cloud.index, category, code });
+      },
       warning: (error) => {
         if (!this.active(run, cloud)) return;
         run.diagnostic?.('cloud.warning', { connection: cloud.index });
@@ -363,10 +479,33 @@ export class VoiceSession {
       },
       disconnected: (error) => {
         if (!this.active(run, cloud)) return;
+        const now = performance.now();
         cloud.connected = false;
-        this.fail(run, error, 'cloud-disconnected');
+        if (
+          error instanceof VoiceTransportInterrupted &&
+          now - (run.lastCloudRecovery ?? -Infinity) >= recoveryWindowMs
+        ) {
+          run.lastCloudRecovery = now;
+          run.stream?.discardPlayback?.();
+          run.input.clear();
+          run.gate?.reset();
+          run.diagnostic?.('voice.cloud_recovering', { connection: cloud.index });
+          void this.closeCloud(run, cloud, 'transport-lost');
+          this.emit('warning', {
+            message: '语音连接已中断。请继续说话或重说上一个问题，语音将重新连接。',
+          });
+        } else {
+          this.fail(run, error, 'cloud-disconnected');
+        }
       },
     };
+  }
+
+  private hasRecentReply(run: VoiceRun, cloud: LiveConnection, now: number) {
+    return (
+      (cloud.pendingReply !== undefined || cloud.progress !== 'replyAudioReceived') &&
+      cloud.lastReplyActivity !== undefined && now - cloud.lastReplyActivity < run.responseWaitMs
+    );
   }
 
   private tick(run: VoiceRun, cloud: LiveConnection) {
@@ -374,8 +513,11 @@ export class VoiceSession {
     const now = performance.now();
     const pending = cloud.pendingReply;
     const playbackEnd = observePlaybackEnd(cloud, run.stream, now);
+    // GPT-Live streams untagged audio without a reply-complete event.
+    const activeReply = this.hasRecentReply(run, cloud, now);
     if (
       !cloud.responding &&
+      !activeReply &&
       !cloud.delegates &&
       now - Math.max(cloud.lastActivity, playbackEnd) >=
         (pending ? run.responseWaitMs : run.idleMs) &&
@@ -420,6 +562,18 @@ export class VoiceSession {
       cloud.lastActivity = now;
       cloud.pendingReply ??= 'audioSubmitted';
       this.reportProgress(cloud, 'audioSubmitted');
+      if (
+        cloud.unrecognizedSince !== undefined &&
+        now - cloud.unrecognizedSince >= run.responseWaitMs &&
+        run.gate?.speaking &&
+        !cloud.responding &&
+        !cloud.delegates
+      ) {
+        cloud.unrecognizedSince = undefined;
+        cloud.continuousInput = true;
+        run.diagnostic?.('voice.continuous_input', { connection: cloud.index });
+        this.emit('voiceState', this.status());
+      }
     }
     return true;
   }
@@ -431,7 +585,13 @@ export class VoiceSession {
   private reportProgress(cloud: LiveConnection, progress: VoiceProgress) {
     if (progressOrder[progress] <= progressOrder[cloud.progress]) return;
     cloud.progress = progress;
-    this.run?.diagnostic?.('cloud.progress', { connection: cloud.index, progress });
+    cloud.unrecognizedSince = progress === 'audioSubmitted' ? performance.now() : undefined;
+    cloud.continuousInput = false;
+    this.run?.diagnostic?.('cloud.progress', {
+      connection: cloud.index,
+      turn: cloud.turn,
+      progress,
+    });
     if (cloud.connected) this.emit('voiceState', this.status());
   }
 
@@ -452,7 +612,7 @@ export class VoiceSession {
   private closeCloud(
     run: VoiceRun,
     cloud: LiveConnection,
-    reason: 'idle' | 'reply-timeout' | 'stopping',
+    reason: 'idle' | 'reply-timeout' | 'transport-lost' | 'device-lost' | 'stopping',
   ) {
     if (cloud.closing) return cloud.closing;
     clearInterval(cloud.clock);
@@ -465,7 +625,7 @@ export class VoiceSession {
       ...replyAudioSummary(cloud.replyAudio, run.rate),
     });
     cloud.closing = Promise.resolve()
-      .then(() => cloud.live.close())
+      .then(() => cloud.live.close(reason === 'device-lost'))
       .catch(() => {})
       .then(() => {
         run.diagnostic?.('cloud.closed', { connection: cloud.index });
@@ -474,8 +634,10 @@ export class VoiceSession {
           if (cloud.connected) this.emit('voiceState', this.status());
           return;
         }
-        this.setState('waiting');
-        this.connectIfNeeded(run);
+        if (!run.recoveringAudio) {
+          this.setState('waiting');
+          this.connectIfNeeded(run);
+        }
       });
     return cloud.closing;
   }

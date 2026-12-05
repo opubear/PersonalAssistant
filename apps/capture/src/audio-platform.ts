@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { AudioDeviceInterrupted } from './audio-device-interrupted.js';
 import { probePlaybackRoute } from './pipewire-diagnostics.js';
 import { PipeWirePlaybackQueue } from './pipewire-playback-queue.js';
 import { type VoiceDiagnostic } from './voice-log.js';
@@ -14,7 +15,9 @@ export interface AudioStream {
   close(): Promise<void>;
 }
 
-const routeProbeIntervalMs = 3000;
+export { AudioDeviceInterrupted };
+
+const routeProbeIntervalMs = 10_000;
 
 export interface AudioPlatform {
   readonly supported: boolean;
@@ -80,7 +83,7 @@ class PipeWireStream implements AudioStream {
   private player?: { child: ChildProcessWithoutNullStreams; queue: PipeWirePlaybackQueue };
   private readonly cancelled = new WeakSet<ChildProcessWithoutNullStreams>();
   private readonly args: string[];
-  private routeProbe?: Promise<void>;
+  private routeProbe?: { abort: AbortController; done: Promise<void> };
   private nextRouteProbeAt = 0;
   private readonly frameDeadline: NodeJS.Timeout;
   private pending = Buffer.alloc(0);
@@ -108,7 +111,9 @@ class PipeWireStream implements AudioStream {
     this.ready = this.firstFrame.promise;
     this.player = this.startPlayback();
     const recorder = this.start('pw-record', this.args);
-    recorder.stdin.on('error', () => this.fail(new Error('pw-record 音频管道已断开。')));
+    recorder.stdin.on('error', () =>
+      this.fail(new AudioDeviceInterrupted('pw-record 音频管道已断开。')),
+    );
     recorder.stdin.end();
     recorder.stdout.on('data', (chunk: Buffer) => {
       if (this.closed) return;
@@ -154,7 +159,7 @@ class PipeWireStream implements AudioStream {
         });
         this.processes.delete(processHandle);
         resolve();
-        fail(new Error(`${command} 音频进程已退出。${diagnostic.trim()}`));
+        fail(new AudioDeviceInterrupted(`${command} 音频进程已退出，请检查默认音频设备。`));
       });
     });
     this.processes.set(processHandle, ended);
@@ -174,7 +179,9 @@ class PipeWireStream implements AudioStream {
         ),
       ),
     );
-    processHandle.stdout.on('error', () => fail(new Error(`${command} 音频管道已断开。`)));
+    processHandle.stdout.on('error', () =>
+      fail(new AudioDeviceInterrupted(`${command} 音频管道已断开。`)),
+    );
     return processHandle;
   }
 
@@ -207,6 +214,7 @@ class PipeWireStream implements AudioStream {
     const player = this.player;
     if (!player || this.closed) return;
     this.player = undefined;
+    this.routeProbe?.abort.abort();
     this.nextRouteProbeAt = 0;
     this.cancelled.add(player.child);
     player.queue.stop('pipewire.playback_discarded');
@@ -229,7 +237,8 @@ class PipeWireStream implements AudioStream {
       now >= this.nextRouteProbeAt
     ) {
       this.nextRouteProbeAt = now + routeProbeIntervalMs;
-      this.routeProbe = probePlaybackRoute(childPid, this.environment, log)
+      const abort = new AbortController();
+      const done = probePlaybackRoute(childPid, this.environment, log, abort.signal)
         .then((silenced) => {
           if (silenced !== undefined && !this.closed && this.player === player)
             this.onOutputSilenced?.(silenced);
@@ -237,6 +246,7 @@ class PipeWireStream implements AudioStream {
         .finally(() => {
           this.routeProbe = undefined;
         });
+      this.routeProbe = { abort, done };
     }
     return playback;
   }
@@ -251,7 +261,8 @@ class PipeWireStream implements AudioStream {
   close() {
     if (this.closed) return this.closed;
     clearTimeout(this.frameDeadline);
-    this.closed = Promise.all([...this.processes.values(), this.routeProbe]).then(() => {});
+    this.routeProbe?.abort.abort();
+    this.closed = Promise.all([...this.processes.values(), this.routeProbe?.done]).then(() => {});
     this.player?.queue.stop('pipewire.playback_closed');
     this.player = undefined;
     this.firstFrame.reject(new Error('音频采集已停止。'));

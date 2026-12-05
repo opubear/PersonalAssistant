@@ -137,6 +137,8 @@ test('Realtime returns correlated Agent results and cancels stale work on new sp
   const first = Promise.withResolvers<string>(),
     second = Promise.withResolvers<string>();
   const pending = [first.promise, second.promise];
+  const busy: boolean[] = [];
+  const errors: (string | null)[] = [];
   const queries: string[] = [],
     signals: AbortSignal[] = [];
   const toolResponse = (id: string, question: string) =>
@@ -161,6 +163,8 @@ test('Realtime returns correlated Agent results and cancels stale work on new sp
       live,
       {
         audio() {},
+        busy: active => busy.push(active),
+        providerError: (_category, code) => errors.push(code),
         async delegate(history, signal) {
           queries.push(history[0]!.text);
           signals.push(signal);
@@ -185,6 +189,10 @@ test('Realtime returns correlated Agent results and cancels stale work on new sp
     assert.deepEqual(JSON.parse(toolOutput?.item.output), { answer: '有会议笔记' });
     assert.equal(followup?.type, 'response.create');
     assert.equal(followup?.response.tool_choice, 'none');
+    assert.equal(busy.at(-1), true);
+    socket.receive('error', { error: { code: 'conversation_already_has_active_response' } });
+    assert.equal(busy.at(-1), false);
+    assert.deepEqual(errors, ['conversation_already_has_active_response']);
 
     socket.receive('response.created', { response: { id: 'resp_call_2' } });
     toolResponse('call_2', '查另一个文件');
@@ -240,3 +248,160 @@ test('Realtime preserves the user/assistant order when input transcription compl
     await live.close();
   }
 });
+
+test('Realtime rejects a delayed tool reply while allowing a new automatic reply', async () => {
+  const socket = new TestSocket();
+  const live = session(socket);
+  const played: number[] = [];
+  await open(socket, live, {
+    audio: (pcm) => played.push(pcm[0]!),
+    delegate: async () => '旧结果',
+    disconnected: assert.fail,
+  });
+  try {
+    socket.receive('response.done', {
+      response: {
+        id: 'tool',
+        status: 'completed',
+        output: [
+          {
+            type: 'function_call',
+            call_id: 'question',
+            name: 'ask_qiyi',
+            arguments: JSON.stringify({ question: '旧问题' }),
+          },
+        ],
+      },
+    });
+    await new Promise((done) => setImmediate(done));
+    const followup = socket.sent.at(-1)!;
+    assert.equal(followup.type, 'response.create');
+    socket.receive('input_audio_buffer.speech_started');
+    socket.receive('response.created', { response: { id: 'new' } });
+    socket.receive('response.created', {
+      response: { id: 'old', metadata: followup.response.metadata },
+    });
+    assert.equal(socket.sent.at(-1)?.type, 'response.cancel');
+    assert.equal(socket.sent.at(-1)?.response_id, 'old');
+    for (const [response_id, byte] of [
+      ['old', 1],
+      ['new', 2],
+    ] as const) {
+      socket.receive('response.output_audio.delta', {
+        response_id,
+        item_id: response_id,
+        content_index: 0,
+        delta: Buffer.alloc(960, byte).toString('base64'),
+      });
+    }
+    assert.deepEqual(played, [2]);
+  } finally {
+    await live.close();
+  }
+});
+
+test('Realtime releases a missing transcript on deadline and ignores it if it arrives late', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const socket = new TestSocket();
+  const live = session(socket);
+  const transcript: VoiceTranscript[] = [];
+  const warnings: Error[] = [];
+  const disconnects: Error[] = [];
+  await open(socket, live, {
+    audio() {},
+    transcript: (fragment) => transcript.push(fragment),
+    warning: (error) => warnings.push(error),
+    disconnected: (error) => disconnects.push(error),
+  });
+  try {
+    socket.receive('input_audio_buffer.committed', { item_id: 'missing' });
+    socket.receive('input_audio_buffer.committed', { item_id: 'real' });
+    socket.receive('conversation.item.input_audio_transcription.completed', {
+      item_id: 'real',
+      transcript: '用户',
+    });
+    for (const status of ['cancelled', 'incomplete']) {
+      socket.receive('response.done', {
+        response: {
+          id: status,
+          status,
+          output: [{ type: 'message', role: 'assistant', content: [{ transcript: status }] }],
+        },
+      });
+    }
+    assert.deepEqual(transcript, []);
+    now = 2000;
+    t.mock.timers.tick(2000);
+    socket.receive('conversation.item.input_audio_transcription.completed', {
+      item_id: 'missing',
+      transcript: '过期',
+    });
+    assert.deepEqual(transcript, [
+      { role: 'user', text: '用户' },
+      { role: 'assistant', text: 'cancelled' },
+      { role: 'assistant', text: 'incomplete' },
+    ]);
+    socket.receive('error', { error: { code: 'input_audio_buffer_commit_empty' } });
+    assert.equal(warnings.length, 1);
+    assert.equal(live.sendAudio(Buffer.alloc(960)), true);
+    socket.receive('error', { error: { code: 'invalid_api_key' } });
+    assert.equal(disconnects.length, 1);
+    assert.equal(live.sendAudio(Buffer.alloc(960)), false);
+  } finally {
+    await live.close();
+  }
+});
+
+for (const { name, ids, pads, unplayedMs, heardMs } of [
+  { name: 'leading silence', ids: ['current'], pads: [120], unplayedMs: 160, heardMs: 0 },
+  {
+    name: 'previous item tail',
+    ids: ['previous', 'current'],
+    pads: [120, 0],
+    unplayedMs: 90,
+    heardMs: 0,
+  },
+  {
+    name: 'previous item drained',
+    ids: ['previous', 'current'],
+    pads: [120, 0],
+    unplayedMs: 21,
+    heardMs: 19,
+  },
+  {
+    name: 'new preroll in the same item',
+    ids: ['current', 'current'],
+    pads: [120, 120],
+    unplayedMs: 160,
+    heardMs: 40,
+  },
+]) {
+  test(`Realtime truncates at the current item offset with ${name}`, async () => {
+    const socket = new TestSocket();
+    const live = session(socket);
+    await open(socket, live, {
+      audio: (_pcm, queued) => queued?.(pads.shift()!),
+      interruptAudio: () => unplayedMs,
+      disconnected: assert.fail,
+    });
+    try {
+      socket.receive('response.created', { response: { id: 'r' } });
+      for (const item_id of ids) {
+        socket.receive('response.output_audio.delta', {
+          response_id: 'r',
+          item_id,
+          content_index: 0,
+          delta: Buffer.alloc(1920, 1).toString('base64'), // 40 ms of PCM
+        });
+      }
+      socket.receive('input_audio_buffer.speech_started');
+      assert.equal(socket.sent.at(-1)?.type, 'conversation.item.truncate');
+      assert.equal(socket.sent.at(-1)?.item_id, 'current');
+      assert.equal(socket.sent.at(-1)?.audio_end_ms, heardMs);
+    } finally {
+      await live.close();
+    }
+  });
+}

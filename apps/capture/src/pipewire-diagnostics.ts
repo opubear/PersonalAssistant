@@ -143,13 +143,20 @@ export async function probePlaybackRoute(
   childPid: number,
   env: NodeJS.ProcessEnv,
   diagnostic?: VoiceDiagnostic,
+  signal?: AbortSignal,
 ) {
   // Give the session manager time to link a newly started player.
-  await delay(150);
   try {
-    const { stdout } = await run('pw-dump', { env, timeout: 1500, maxBuffer: 8 * 1024 * 1024 });
+    await delay(150, undefined, { signal });
+    const { stdout } = await run('pw-dump', {
+      env,
+      signal,
+      timeout: 1500,
+      maxBuffer: 8 * 1024 * 1024,
+    });
     return inspectPlaybackRoute(JSON.parse(stdout) as PipeWireObject[], childPid, diagnostic);
   } catch (error) {
+    if (signal?.aborted) return undefined;
     const code = (error as NodeJS.ErrnoException).code;
     diagnostic?.('pipewire.route_probe_failed', {
       childPid,

@@ -1,4 +1,5 @@
 import type { Writable } from 'node:stream';
+import { AudioDeviceInterrupted } from './audio-device-interrupted.js';
 import type { VoiceDiagnostic } from './voice-log.js';
 
 const prerollMs = 120;
@@ -51,7 +52,10 @@ export class PipeWirePlaybackQueue {
     const payloadBytes = pcm.length + (prime ? this.preroll.length : 0);
     this.receivedBytes += pcm.length;
     if (payloadBytes > this.buffer.length - this.queuedBytes) {
-      this.fail('pipewire.playback_overflow', '待播语音超过 16 秒缓冲上限，已停止语音会话。');
+      this.fail(
+        'pipewire.playback_overflow',
+        new Error('待播语音超过 16 秒缓冲上限，已停止语音会话。'),
+      );
       return;
     }
 
@@ -87,7 +91,10 @@ export class PipeWirePlaybackQueue {
     const offset = this.writtenBytes % this.buffer.length;
     const count = Math.min(this.maxWriteBytes, this.queuedBytes, this.buffer.length - offset);
     this.deadline = setTimeout(() => {
-      this.fail('pipewire.playback_stalled', '播放管道已连续 5 秒无法写入，请检查默认扬声器。');
+      this.fail(
+        'pipewire.playback_stalled',
+        new Error('播放管道已连续 5 秒无法写入，请检查默认扬声器。'),
+      );
     }, stallTimeoutMs);
     this.output.write(this.buffer.subarray(offset, offset + count), (error) => {
       if (this.stopped) return;
@@ -124,14 +131,22 @@ export class PipeWirePlaybackQueue {
     };
   }
 
-  private writeFailed(cause: Error) {
-    this.fail('pipewire.playback_write_failed', 'pw-play 音频管道已断开。', cause);
+  private writeFailed(cause: NodeJS.ErrnoException) {
+    const disconnected =
+      cause.code === 'EPIPE' ||
+      cause.code === 'ECONNRESET' ||
+      cause.code === 'ERR_STREAM_DESTROYED';
+    const message = 'pw-play 音频管道已断开。';
+    const error = disconnected
+      ? new AudioDeviceInterrupted(message, { cause })
+      : new Error(message, { cause });
+    this.fail('pipewire.playback_write_failed', error);
   }
 
-  private fail(event: string, message: string, cause?: Error) {
+  private fail(event: string, error: Error) {
     if (this.stopped) return;
     this.stop(event);
-    this.onFailure(new Error(message, { cause }));
+    this.onFailure(error);
   }
 
   stop(event: string) {

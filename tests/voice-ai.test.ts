@@ -18,19 +18,31 @@ import { restoreWorkerError, serializeWorkerError } from '../apps/ai/src/api-wor
 import { WorkerApiConversation } from '../apps/ai/src/worker-api-conversation.js';
 import { ApiConversation } from '../apps/ai/src/api-conversation.js';
 import { GptLive } from '../apps/ai/src/gpt-live.js';
+import { RealtimeVoice } from '../apps/ai/src/realtime-voice.js';
+import { GptLiveTranscript } from '../apps/ai/src/gpt-live-transcript.js';
 import {
+  rememberVoiceId,
   type VoiceBackground,
   type VoiceLive,
   type VoiceLiveEvents,
+  type VoiceStrategy,
   type VoiceTranscript,
 } from '../apps/ai/src/voice-live.js';
 import { RealtimeAudioBuffer } from '../apps/capture/src/realtime-audio-buffer.js';
 import { VoiceLog } from '../apps/capture/src/voice-log.js';
-import { inspectPlaybackRoute } from '../apps/capture/src/pipewire-diagnostics.js';
+import {
+  inspectPlaybackRoute,
+  probePlaybackRoute,
+} from '../apps/capture/src/pipewire-diagnostics.js';
 import { VoiceSession } from '../apps/capture/src/voice-session.js';
 import { defaultVoiceSettings, loadVoiceSettings } from '../apps/capture/src/voice-settings.js';
-import { createSpeechDetector, type SpeechDetector } from '../apps/capture/src/speech-detector.js';
 import {
+  createSpeechDetector,
+  SpeechGate,
+  type SpeechDetector,
+} from '../apps/capture/src/speech-detector.js';
+import {
+  AudioDeviceInterrupted,
   PipeWireAudioPlatform,
   type AudioPlatform,
   type AudioStream,
@@ -270,13 +282,59 @@ test('microphone buffering evicts the oldest at 50 slots or 1000 ms, whichever c
   assert.equal(input.hasAudio(2000), false);
 });
 
+test('bursty microphone delivery keeps speech and generated silence within the live upload rate', () => {
+  const input = new RealtimeAudioBuffer();
+  const silence = Buffer.alloc(960);
+  const speech: number[] = [];
+  const frames = 1600;
+  let uploadedMs = 0;
+  for (let tick = 0; tick < frames + 50; tick++) {
+    const now = tick * 20;
+    if (tick < frames && tick % 16 === 0) {
+      for (let i = 1; i <= 16; i++) input.push([numberedFrame(tick + i)], now);
+    }
+    input.sendDue(now, silence, (pcm) => {
+      uploadedMs += 20;
+      if (pcm !== silence) speech.push(pcm.readUInt16LE(2));
+      return true;
+    });
+    assert.ok(uploadedMs <= now + 1000, `uploaded ${uploadedMs} ms by ${now} ms`);
+  }
+  assert.deepEqual(
+    speech,
+    Array.from({ length: frames }, (_, i) => i + 1),
+  );
+});
+
+test('a long handshake preserves speech and the endpoint pause, then catches up to new speech', () => {
+  const input = new RealtimeAudioBuffer();
+  const silence = Buffer.alloc(960);
+  input.retainForConnection();
+  for (let id = 1; id <= 150; id++) input.push([numberedFrame(id)], id * 20);
+  input.prepareUpload(3000);
+  const sent: number[] = [];
+  let newSpeechAt = 0;
+  for (let now = 3020; now <= 8260; now += 20) {
+    input.push(now === 8000 ? [numberedFrame(151)] : [], now);
+    input.sendDue(now, silence, pcm => {
+      const id = pcm.readUInt16LE(2);
+      sent.push(id);
+      if (id === 151) newSpeechAt = now;
+      return true;
+    });
+  }
+  assert.deepEqual(sent.filter(Boolean), Array.from({ length: 151 }, (_, i) => i + 1));
+  assert.ok(sent.indexOf(151) - sent.indexOf(150) > 40);
+  assert.ok(newSpeechAt >= 8000 && newSpeechAt <= 8200);
+});
+
 test('a ready connection skips stale silence without clipping speech that crosses the handshake', () => {
   const input = new RealtimeAudioBuffer();
   const sent: Buffer[] = [];
   const silence = Buffer.alloc(960);
   input.push([speechFrame], 0);
   for (let now = 20; now <= 1000; now += 20) input.push([], now);
-  input.discardLeadingSilence(1000);
+  input.prepareUpload(1000);
   assert.equal(input.hasAudio(1000), false);
   const tick = (now: number) =>
     input.sendDue(now, silence, (frame) => {
@@ -315,6 +373,7 @@ function simulatedAudio() {
   let reportOutput: ((silenced: boolean) => void) | undefined;
   let closed = 0;
   let holdWrites = false;
+  let discarded = 0;
   let pendingMs = 0;
   let writtenUntil = 0;
   const played: Buffer[] = [];
@@ -345,6 +404,7 @@ function simulatedAudio() {
           return writtenUntil;
         },
         discardPlayback() {
+          discarded++;
           pendingMs = 0;
           writtenUntil = 0;
         },
@@ -357,6 +417,7 @@ function simulatedAudio() {
   return {
     platform,
     played,
+    discarded: () => discarded,
     holdPlayback() {
       holdWrites = true;
     },
@@ -381,17 +442,24 @@ function clockedVoice(
   const hardware = simulatedAudio();
   let now = 0;
   const diagnostics: string[] = [];
+  const warnings: unknown[] = [];
+  const diagnosticFields: (Record<string, unknown> | undefined)[] = [];
   t.mock.method(performance, 'now', () => now);
   t.mock.timers.enable({ apis: ['setInterval'] });
   const voice = new VoiceSession(
     hardware.platform,
     createLive,
-    () => {},
+    (event, data) => {
+      if (event === 'warning') warnings.push(data.message);
+    },
     async () => '',
     {
       detector: fixtureDetector,
       loadSettings: () => settings,
-      diagnostic: (event) => diagnostics.push(event),
+      diagnostic: (event, fields) => {
+        diagnostics.push(event);
+        diagnosticFields.push(fields);
+      },
     },
   );
   t.after(async () => {
@@ -400,6 +468,10 @@ function clockedVoice(
   return {
     voice,
     diagnostics,
+    warnings,
+    diagnosticFields,
+    played: hardware.played,
+    discarded: hardware.discarded,
     holdPlayback: hardware.holdPlayback,
     drainPlayback: hardware.drainPlayback,
     capture: hardware.feed,
@@ -530,7 +602,7 @@ for (const batchSize of [1, 2, 3]) {
   });
 }
 
-test('synchronous GPT-Live disconnect during upload only logs the preceding recoverable backpressure', async (t) => {
+test('synchronous GPT-Live send failure only logs the preceding recoverable backpressure', async (t) => {
   const socket = new TestSocket();
   const { voice, tick, diagnostics } = clockedVoice(
     t,
@@ -546,7 +618,9 @@ test('synchronous GPT-Live disconnect during upload only logs the preceding reco
   tick();
   socket.bufferedAmount = 0;
   tick();
-  socket.readyState = WebSocket.CLOSING;
+  t.mock.method(socket, 'send', () => {
+    throw new Error('unexpected send failure on an open socket');
+  });
   tick();
   assert.equal(voice.status().state, 'stopping');
   await voice.stop();
@@ -563,6 +637,629 @@ test('synchronous GPT-Live disconnect during upload only logs the preceding reco
     ['cloud.send_blocked', 'cloud.send_resumed', 'voice.failure', 'cloud.closing', 'cloud.closed'],
   );
 });
+
+async function startSocketVoice(t: TestContext, strategy: VoiceStrategy) {
+  const socket = new TestSocket();
+  const Adapter = strategy === 'gpt-live' ? GptLive : RealtimeVoice;
+  const clock = clockedVoice(t, () => new Adapter({ apiKey: 'fixture' }, () => socket), {
+    ...defaultVoiceSettings,
+    strategy,
+  });
+  await clock.voice.start();
+  for (let i = 0; i < 3; i++) clock.tick(speechFrame);
+  socket.open();
+  if (strategy === 'gpt-live') socket.message({ type: 'session.started' });
+  else {
+    socket.message({ type: 'session.created' });
+    socket.message({ type: 'session.updated' });
+  }
+  await new Promise((done) => setImmediate(done));
+  assert.equal(clock.voice.status().state, 'listening');
+  clock.tick();
+  return { ...clock, socket };
+}
+
+for (const strategy of ['gpt-live', 'realtime'] as const) {
+  for (const code of [1006, 1012, 1008]) {
+    test(`${strategy} uses close code ${code} after an upload sees the closing transport`, async (t) => {
+      const { voice, tick, diagnostics, socket } = await startSocketVoice(t, strategy);
+      const sent = socket.sent.length;
+      socket.readyState = WebSocket.CLOSING;
+      tick();
+      assert.equal(voice.status().state, 'listening');
+      socket.readyState = WebSocket.CLOSED;
+      socket.dispatchEvent(new Event('error'));
+      tick();
+      assert.equal(socket.sent.length, sent);
+      assert.equal(voice.status().state, 'listening');
+      socket.dispatchEvent(new CloseEvent('close', { code }));
+      await new Promise((done) => setImmediate(done));
+      const recoverable = code !== 1008;
+      assert.equal(voice.status().state, recoverable ? 'waiting' : 'stopped');
+      assert.equal(diagnostics.includes('voice.cloud_recovering'), recoverable);
+      assert.equal(diagnostics.includes('voice.failure'), !recoverable);
+      if (!recoverable) {
+        for (let i = 0; i < 3; i++) tick(speechFrame);
+        assert.equal(voice.status().state, 'stopped');
+        assert.equal(diagnostics.filter((event) => event === 'cloud.connecting').length, 1);
+      }
+    });
+  }
+
+  test(`${strategy} stops a stalled closing transport if the close event never arrives`, async (t) => {
+    const { voice, tick, advanceTo, diagnostics, diagnosticFields, socket } =
+      await startSocketVoice(t, strategy);
+    socket.readyState = WebSocket.CLOSING;
+    tick();
+    advanceTo(performance.now() + 5000);
+    await new Promise((done) => setImmediate(done));
+    assert.equal(voice.status().state, 'stopped');
+    assert.equal(diagnosticFields[diagnostics.indexOf('voice.failure')]?.reason, 'upload-stall');
+  });
+
+  test(`${strategy} stays stopped if the close code arrives after an explicit stop`, async (t) => {
+    const { voice, tick, diagnostics, socket } = await startSocketVoice(t, strategy);
+    socket.readyState = WebSocket.CLOSING;
+    tick();
+    await voice.stop();
+    socket.dispatchEvent(new CloseEvent('close', { code: 1006 }));
+    for (let i = 0; i < 3; i++) tick(speechFrame);
+    assert.equal(voice.status().state, 'stopped');
+    assert.equal(diagnostics.includes('voice.cloud_recovering'), false);
+    assert.equal(diagnostics.filter((event) => event === 'cloud.connecting').length, 1);
+  });
+
+  test(`${strategy} rejects a transport error before the handshake completes`, async () => {
+    const socket = new TestSocket();
+    const Adapter = strategy === 'gpt-live' ? GptLive : RealtimeVoice;
+    const live = new Adapter({ apiKey: 'fixture' }, () => socket);
+    const started = live.start({ audio() {}, disconnected: assert.fail });
+    socket.dispatchEvent(new Event('error'));
+    await assert.rejects(started, /连接失败/);
+    assert.equal(socket.readyState, WebSocket.CLOSED);
+  });
+}
+
+test('GPT-Live keeps a short-idle voice connection open while waiting for transcription', async (t) => {
+  const socket = new TestSocket();
+  const { voice, tick, advanceTo, diagnostics } = clockedVoice(
+    t,
+    () => new GptLive({ apiKey: 'fixture' }, () => socket),
+    { ...defaultVoiceSettings, activeIdleSeconds: 0.1 },
+  );
+  await voice.start();
+  for (let i = 0; i < 3; i++) tick(numberedFrame(i + 1));
+  socket.open();
+  socket.message({ type: 'session.started' });
+  await new Promise((done) => setImmediate(done));
+  try {
+    advanceTo(160);
+    socket.message({ type: 'session.output_audio.delta', delta: speechFrame.toString('base64') });
+    socket.message({
+      type: 'session.delegation.created',
+      offset_ms: 160,
+      delegation: { id: 'waiting', target: 'client' },
+    });
+    advanceTo(1200);
+    assert.ok(!diagnostics.includes('cloud.closing'));
+    assert.equal(voice.status().state, 'listening');
+  } finally {
+    const stopped = voice.stop();
+    await Promise.resolve();
+    socket.message({ type: 'session.closed' });
+    await stopped;
+  }
+});
+
+test('GPT-Live plays the current reply when microphone noise keeps the local gate open', async (t) => {
+  const socket = new TestSocket();
+  const { voice, tick, played } = clockedVoice(
+    t,
+    () => new GptLive({ apiKey: 'fixture' }, () => socket),
+  );
+  await voice.start();
+  for (let i = 0; i < 3; i++) tick(speechFrame);
+  socket.open();
+  socket.message({ type: 'session.started' });
+  await new Promise((done) => setImmediate(done));
+  try {
+    for (let i = 0; i < 10; i++) tick(speechFrame);
+    socket.message({
+      type: 'session.output_transcript.delta',
+      delta: '一、二',
+      start_ms: 200,
+      end_ms: 400,
+    });
+    socket.message({ type: 'session.output_audio.delta', delta: speechFrame.toString('base64') });
+    assert.deepEqual(played, [speechFrame]);
+    assert.equal(voice.status().progress, 'replyAudioReceived');
+  } finally {
+    const stopped = voice.stop();
+    await Promise.resolve();
+    socket.message({ type: 'session.closed' });
+    await stopped;
+  }
+});
+
+test('GPT-Live keeps speech on one connection across a pause before the assistant replies', async (t) => {
+  const socket = new TestSocket();
+  const { voice, tick, diagnostics, played } = clockedVoice(
+    t,
+    () => new GptLive({ apiKey: 'fixture' }, () => socket),
+  );
+  const quiet = Buffer.alloc(speechFrame.length);
+  await voice.start();
+  for (let i = 0; i < 3; i++) tick(speechFrame);
+  socket.open();
+  socket.message({ type: 'session.started' });
+  await new Promise((done) => setImmediate(done));
+  try {
+    for (let i = 0; i < 12; i++) tick(quiet);
+    socket.message({
+      type: 'session.input_transcript.delta',
+      delta: '请慢慢',
+      start_ms: 0,
+      end_ms: 100,
+    });
+    for (let i = 0; i < 8; i++) tick(speechFrame);
+    for (let i = 0; i < 12; i++) tick(quiet);
+    assert.ok(!diagnostics.includes('cloud.closing'));
+    socket.message({ type: 'session.output_audio.delta', delta: speechFrame.toString('base64') });
+    assert.deepEqual(played, [speechFrame]);
+  } finally {
+    const stopped = voice.stop();
+    await Promise.resolve();
+    socket.message({ type: 'session.closed' });
+    await stopped;
+  }
+});
+
+test('a continuous input hint expires on silence or transcription without raising an error', async (t) => {
+  let events!: VoiceLiveEvents;
+  const { voice, tick, diagnostics, warnings } = clockedVoice(
+    t,
+    () => ({
+      sampleRate: 24_000,
+      async start(callbacks) {
+        events = callbacks;
+      },
+      sendAudio: () => true,
+      async close() {},
+    }),
+    { ...defaultVoiceSettings, responseWaitSeconds: 0.5 },
+  );
+  await voice.start();
+  for (let i = 0; i < 3; i++) tick(speechFrame);
+  await Promise.resolve();
+  for (let i = 0; i < 100; i++) tick(speechFrame);
+  assert.equal(diagnostics.filter((event) => event === 'voice.continuous_input').length, 1);
+  assert.equal(voice.status().state, 'listening');
+  assert.equal(voice.status().continuousInput, true);
+  for (let i = 0; i < 6; i++) tick(Buffer.alloc(speechFrame.length));
+  assert.equal(voice.status().continuousInput, undefined);
+  await voice.stop();
+  await voice.start();
+  for (let i = 0; i < 3; i++) tick(speechFrame);
+  await Promise.resolve();
+  for (let i = 0; i < 40; i++) tick(speechFrame);
+  assert.equal(voice.status().continuousInput, true);
+  events.transcript?.({ role: 'user', text: '请从一数到十' });
+  assert.equal(voice.status().continuousInput, undefined);
+  assert.equal(voice.status().progress, 'inputRecognized');
+  assert.deepEqual(warnings, []);
+});
+
+test('GPT-Live keeps the connection through noise and a confirmed spoken interruption', async (t) => {
+  const socket = new TestSocket();
+  const { voice, tick, advanceTo, diagnostics, played, discarded, holdPlayback, drainPlayback } =
+    clockedVoice(t, () => new GptLive({ apiKey: 'fixture' }, () => socket), {
+      ...defaultVoiceSettings,
+      activeIdleSeconds: 0.1,
+      responseWaitSeconds: 0.5,
+    });
+  const audio = (id: number) =>
+    socket.message({
+      type: 'session.output_audio.delta',
+      delta: numberedFrame(id).toString('base64'),
+    });
+  const caption = (role: 'input' | 'output', start_ms: number, end_ms: number) =>
+    socket.message({ type: `session.${role}_transcript.delta`, delta: '测试', start_ms, end_ms });
+  await voice.start();
+  for (let i = 0; i < 3; i++) tick(speechFrame);
+  socket.open();
+  socket.message({ type: 'session.started' });
+  await new Promise((done) => setImmediate(done));
+  try {
+    for (let i = 0; i < 6; i++) tick(Buffer.alloc(speechFrame.length));
+    advanceTo(420);
+    caption('output', 200, 400);
+    advanceTo(780);
+    assert.ok(!diagnostics.includes('cloud.closing'));
+    holdPlayback();
+    audio(1);
+    caption('input', 240, 350); // Overlapping ASR alone must not interrupt playback.
+    assert.equal(discarded(), 0);
+    advanceTo(1040);
+    for (let i = 0; i < 3; i++) tick(speechFrame);
+    caption('output', 600, 1200);
+    caption('output', 1200, 1800);
+    caption('input', 0, 150); // Late caption of the original question.
+    audio(2);
+    assert.equal(discarded(), 0);
+    caption('input', 950, 1100);
+    assert.equal(discarded(), 1);
+    audio(3); // Old PCM already in transit.
+    caption('output', 100, 200); // A delayed caption must not release that PCM.
+    audio(4);
+    caption('output', 1150, 1300);
+    drainPlayback();
+    audio(5);
+    assert.deepEqual(played, [numberedFrame(1), numberedFrame(2), numberedFrame(5)]);
+    assert.equal(diagnostics.filter((event) => event === 'cloud.connecting').length, 1);
+    assert.ok(!diagnostics.includes('cloud.closing'));
+    // If a new answer starts without a caption, old suppression has a deadline.
+    for (let i = 0; i < 6; i++) tick(Buffer.alloc(speechFrame.length));
+    for (let i = 0; i < 3; i++) tick(speechFrame);
+    caption('input', 1350, 1400);
+    advanceTo(1650);
+    audio(6);
+    assert.deepEqual(played.at(-1), numberedFrame(6));
+  } finally {
+    const stopped = voice.stop();
+    await Promise.resolve();
+    socket.message({ type: 'session.closed' });
+    await stopped;
+  }
+});
+
+test('GPT-Live silence does not postpone the no-reply timeout', async (t) => {
+  const socket = new TestSocket();
+  const { voice, tick, advanceTo, diagnostics } = clockedVoice(
+    t,
+    () => new GptLive({ apiKey: 'fixture' }, () => socket),
+    { ...defaultVoiceSettings, activeIdleSeconds: 0.1, responseWaitSeconds: 0.5 },
+  );
+  await voice.start();
+  for (let i = 0; i < 3; i++) tick(speechFrame);
+  socket.open();
+  socket.message({ type: 'session.started' });
+  await new Promise((done) => setImmediate(done));
+  for (let i = 0; i < 6; i++) tick(Buffer.alloc(speechFrame.length));
+  advanceTo(559);
+  socket.message({
+    type: 'session.output_audio.delta',
+    delta: Buffer.alloc(speechFrame.length).toString('base64'),
+  });
+  assert.ok(!diagnostics.includes('cloud.closing'));
+  advanceTo(680);
+  assert.ok(diagnostics.includes('cloud.closing'));
+  await Promise.resolve();
+  socket.message({ type: 'session.closed' });
+  await new Promise((done) => setImmediate(done));
+  assert.equal(voice.status().state, 'waiting');
+});
+
+for (const interrupt of [true, false]) {
+  test(`GPT-Live audio-only reply ends with ${interrupt ? 'a confirmed turn and reply timeout' : 'the normal idle window'}`, async (t) => {
+    const socket = new TestSocket();
+    const call = clockedVoice(t, () => new GptLive({ apiKey: 'fixture' }, () => socket), {
+      ...defaultVoiceSettings, activeIdleSeconds: 0.2, responseWaitSeconds: 0.8,
+    });
+    await call.voice.start();
+    for (let i = 0; i < 3; i++) call.tick(speechFrame);
+    socket.open();
+    socket.message({ type: 'session.started' });
+    await new Promise(done => setImmediate(done));
+    for (let i = 0; i < 6; i++) call.tick(Buffer.alloc(speechFrame.length));
+    if (interrupt) call.holdPlayback();
+    socket.message({ type: 'session.output_audio.delta', delta: speechFrame.toString('base64') });
+    if (interrupt) {
+      for (let i = 0; i < 3; i++) call.tick(speechFrame);
+      socket.message({ type: 'session.input_transcript.delta', delta: '再问', start_ms: 220, end_ms: 240 });
+      assert.equal(call.discarded(), 1);
+      assert.equal(call.voice.status().progress, 'inputRecognized');
+      call.advanceTo(560);
+      assert.ok(!call.diagnostics.includes('cloud.closing'));
+      call.advanceTo(1160);
+      assert.match(String(call.warnings.at(-1)), /已收到你的语音转写/);
+    } else {
+      call.advanceTo(460);
+      assert.deepEqual(call.warnings, []);
+    }
+    assert.ok(call.diagnostics.includes('cloud.closing'));
+    await Promise.resolve();
+    socket.message({ type: 'session.closed' });
+  });
+}
+
+for (const [category, code, recoverable] of [
+  ['server_error', null, true],
+  ['invalid_request_error', 'invalid_value', false],
+  ['rate_limit_error', 'insufficient_quota', false],
+] as const) {
+  test(`GPT-Live classifies ${category} without logging server message text`, async (t) => {
+    const socket = new TestSocket();
+    const { voice, tick, diagnostics, diagnosticFields } = clockedVoice(
+      t,
+      () => new GptLive({ apiKey: 'fixture' }, () => socket),
+    );
+    await voice.start();
+    for (let i = 0; i < 3; i++) tick(speechFrame);
+    socket.open();
+    socket.message({ type: 'session.started' });
+    await new Promise((done) => setImmediate(done));
+    socket.message({ type: 'error', error: { type: category, code, message: 'private fixture' } });
+    await new Promise((done) => setImmediate(done));
+    assert.equal(voice.status().state, recoverable ? 'waiting' : 'stopped');
+    const fields = diagnosticFields[diagnostics.indexOf('cloud.provider_error')];
+    assert.equal(fields?.category, category);
+    assert.equal(fields?.code, code);
+    assert.ok(!JSON.stringify(diagnosticFields).includes('private fixture'));
+  });
+}
+
+test('GPT-Live keeps the call open after a rate-limited input append', async (t) => {
+  const socket = new TestSocket();
+  const { voice, tick, warnings, played } = clockedVoice(
+    t,
+    () => new GptLive({ apiKey: 'fixture' }, () => socket),
+  );
+  await voice.start();
+  for (let i = 0; i < 3; i++) tick(speechFrame);
+  socket.open();
+  socket.message({ type: 'session.started' });
+  await new Promise((done) => setImmediate(done));
+  for (let i = 0; i < 2; i++)
+    socket.message({
+      type: 'error',
+      error: { type: 'invalid_request_error', code: 'input_audio_rate_limit_exceeded' },
+    });
+  assert.equal(voice.status().state, 'listening');
+  assert.equal(warnings.length, 1);
+  tick(speechFrame);
+  socket.message({ type: 'session.output_audio.delta', delta: speechFrame.toString('base64') });
+  assert.deepEqual(played, [speechFrame]);
+  const stopped = voice.stop();
+  socket.message({ type: 'session.closed' });
+  await stopped;
+});
+
+test('transient GPT-Live disconnect preserves the microphone and retries only on new speech', async (t) => {
+  const sockets: TestSocket[] = [];
+  const { voice, tick, advanceTo } = clockedVoice(
+    t,
+    () =>
+      new GptLive({ apiKey: 'fixture' }, () => {
+        const socket = new TestSocket();
+        sockets.push(socket);
+        return socket;
+      }),
+  );
+  const speak = () => {
+    for (let i = 0; i < 3; i++) tick(speechFrame);
+  };
+  const establish = async (index: number) => {
+    const socket = sockets[index]!;
+    socket.open();
+    socket.message({ type: 'session.started' });
+    await new Promise((done) => setImmediate(done));
+    return socket;
+  };
+  const disconnect = async (socket: TestSocket) => {
+    socket.readyState = WebSocket.CLOSED;
+    socket.dispatchEvent(new CloseEvent('close', { code: 1006 }));
+    await new Promise((done) => setImmediate(done));
+  };
+  await voice.start();
+  speak();
+  await disconnect(await establish(0));
+  assert.equal(voice.status().state, 'waiting');
+  advanceTo(1000);
+  assert.equal(sockets.length, 1);
+  speak();
+  await disconnect(await establish(1));
+  assert.equal(voice.status().state, 'stopped');
+  speak();
+  assert.equal(sockets.length, 2);
+});
+
+test('audio stream interruption reopens defaults once and stop cancels an in-flight reopen', async () => {
+  let failure: (error: Error) => void = assert.fail;
+  let opens = 0;
+  let closes = 0;
+  const pending = Promise.withResolvers<AudioStream>();
+  const stream = {
+    play() {},
+    async close() {
+      closes++;
+    },
+  };
+  const audio: AudioPlatform = {
+    supported: true,
+    async open(_rate, _feed, onFailure) {
+      failure = onFailure;
+      return ++opens === 3 ? pending.promise : stream;
+    },
+  };
+  const voice = new VoiceSession(
+    audio,
+    () => ({
+      sampleRate: 24_000,
+      async start() {},
+      sendAudio: () => true,
+      async close() {},
+    }),
+    () => {},
+    async () => '',
+    { detector: fixtureDetector },
+  );
+  try {
+    await voice.start();
+    failure(new AudioDeviceInterrupted('fixture route disappeared'));
+    await eventually(() => opens === 2 && voice.status().state === 'waiting');
+    assert.equal(closes, 1);
+    failure(new AudioDeviceInterrupted('fixture repeated failure'));
+    await eventually(() => voice.status().state === 'stopped');
+    assert.equal(opens, 2);
+    assert.equal(closes, 2);
+
+    // A separate run has a fresh recovery budget.
+    const started = voice.start();
+    pending.resolve(stream);
+    await started;
+    const reopen = Promise.withResolvers<AudioStream>();
+    audio.open = async () => {
+      opens++;
+      return reopen.promise;
+    };
+    failure(new AudioDeviceInterrupted('fixture route disappeared again'));
+    await eventually(() => opens === 4);
+    const stopped = voice.stop();
+    reopen.resolve(stream);
+    await stopped;
+    assert.equal(voice.status().state, 'stopped');
+    assert.equal(opens, 4);
+    assert.equal(closes, 4);
+  } finally {
+    await voice.stop();
+  }
+});
+
+test('a live connection reports each voice turn and clears the previous reply statistics', async (t) => {
+  let events!: VoiceLiveEvents;
+  const { voice, tick } = clockedVoice(
+    t,
+    () => ({
+      sampleRate: 24_000,
+      async start(callbacks) {
+        events = callbacks;
+      },
+      sendAudio: () => true,
+      async close() {},
+    }),
+    { ...defaultVoiceSettings, strategy: 'realtime' },
+  );
+  await voice.start();
+  for (let turn = 0; turn < 3; turn++) {
+    for (let i = 0; i < 3; i++) tick(speechFrame);
+    await Promise.resolve();
+    tick(speechFrame);
+    assert.equal(voice.status().progress, 'audioSubmitted');
+    assert.equal(voice.status().replyAudio, undefined);
+    events.transcript?.({ role: 'user', text: '测试问题' });
+    assert.equal(voice.status().progress, 'inputRecognized');
+    events.transcript?.({ role: 'assistant', text: '测试回复' });
+    assert.equal(voice.status().progress, 'replyTranscribed');
+    events.audio(speechFrame);
+    assert.equal(voice.status().progress, 'replyAudioReceived');
+    assert.equal(voice.status().replyAudio?.durationMs, 20);
+    for (let i = 0; i < 6; i++) tick(Buffer.alloc(speechFrame.length));
+  }
+});
+
+test('recent voice events remain deduplicated after more than one retention window', () => {
+  const ids = new Set<string>();
+  for (let index = 0; index < 3000; index++) {
+    const id = String(index);
+    assert.equal(rememberVoiceId(ids, id), true);
+    assert.equal(rememberVoiceId(ids, id), false);
+    assert.ok(ids.size <= 512);
+  }
+  assert.ok(ids.has('2999'));
+  assert.ok(!ids.has('0'));
+});
+
+test('GPT-Live reports malformed event categories without logging event payloads', async (t) => {
+  const socket = new TestSocket();
+  const { voice, tick, diagnostics, diagnosticFields } = clockedVoice(
+    t,
+    () => new GptLive({ apiKey: 'fixture' }, () => socket),
+  );
+  await voice.start();
+  for (let i = 0; i < 3; i++) tick(speechFrame);
+  socket.open();
+  socket.message({ type: 'session.started' });
+  await new Promise((done) => setImmediate(done));
+  socket.dispatchEvent(new MessageEvent('message', { data: 'invalid payload fixture' }));
+  const index = diagnostics.indexOf('cloud.protocol_error');
+  assert.equal(diagnosticFields[index]?.kind, 'json');
+  assert.doesNotMatch(JSON.stringify(diagnosticFields), /invalid payload fixture/);
+  await voice.stop();
+});
+
+test('the local gate preserves the full synthetic pause up to combined lead and tail padding', async () => {
+  const pauses = [60, 120, 160, 240, 320];
+  const retained: number[] = [];
+  for (const pauseMs of pauses) {
+    const gate = new SpeechGate(await fixtureDetector(), Buffer.alloc(960), null);
+    const incoming = [
+      ...Array(6).fill(speechFrame),
+      ...Array(pauseMs / 20).fill(quietFrame),
+      ...Array(6).fill(speechFrame),
+    ];
+    const forwarded = incoming.flatMap((pcm) => gate.push(pcm));
+    assert.equal(forwarded.filter((pcm) => pcm === speechFrame).length, 12);
+    retained.push(forwarded.filter((pcm) => pcm === quietFrame).length * 20);
+    gate.close();
+  }
+  assert.deepEqual(retained, [60, 120, 160, 240, 240]);
+});
+
+test('stopping a pending PipeWire diagnostics probe interrupts its initial wait', async () => {
+  const signal = new AbortController();
+  const reports: unknown[] = [];
+  const probing = probePlaybackRoute(
+    12,
+    { PATH: '/nonexistent' },
+    (event) => reports.push(event),
+    signal.signal,
+  );
+  signal.abort();
+  assert.equal(await probing, undefined);
+  assert.deepEqual(reports, []);
+});
+
+test(
+  'a cancelled PipeWire diagnostics process exits before the timeout',
+  {
+    skip: process.platform !== 'linux',
+  },
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), 'qiyi-probe-abort-'));
+    const pidFile = join(root, 'pid');
+    const signal = new AbortController();
+    try {
+      await writeFile(
+        join(root, 'pw-dump'),
+        ['#!/bin/sh', `echo $$ > "${pidFile}"`, 'exec /bin/sleep 15', ''].join('\n'),
+        { mode: 0o700 },
+      );
+      const reports: unknown[] = [];
+      const probing = probePlaybackRoute(
+        100,
+        { PATH: root },
+        (event) => reports.push(event),
+        signal.signal,
+      );
+      await eventually(() => statSync(pidFile, { throwIfNoEntry: false })?.size !== undefined);
+      const pid = Number(await readFile(pidFile, 'utf8'));
+      signal.abort();
+      assert.equal(await probing, undefined);
+      await eventually(() => {
+        try {
+          process.kill(pid, 0);
+          return false;
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code === 'ESRCH';
+        }
+      });
+      assert.deepEqual(reports, []);
+    } finally {
+      signal.abort();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
 
 for (const handshakeMs of [0, 600]) {
   test(`paced voice catches up after a ${handshakeMs} ms handshake and temporary backpressure`, async (t) => {
@@ -833,46 +1530,35 @@ test('quiet microphone frames neither wake the connection nor leak through speec
   }
 });
 
-test('a delayed handshake keeps local audio running and sends only recent speech', async () => {
-  const hardware = simulatedAudio();
-  const ready = Promise.withResolvers<void>();
-  const sent: Buffer[] = [];
-  const warnings: unknown[] = [];
-  const recentSpeech = Buffer.from(speechFrame);
-  recentSpeech[1] = 1;
-  const voice = new VoiceSession(
-    hardware.platform,
-    () => ({
+for (const endsBeforeReady of [true, false]) {
+  test(`a 2.4 s handshake delivers the whole first utterance when it ends ${endsBeforeReady ? 'before' : 'after'} ready`, async (t) => {
+    const ready = Promise.withResolvers<void>();
+    const sent: number[] = [];
+    const { voice, tick } = clockedVoice(t, () => ({
       sampleRate: 24_000,
       start: () => ready.promise,
       sendAudio(frame) {
-        sent.push(frame);
+        sent.push(frame.readUInt16LE(2));
         return true;
       },
       async close() {},
-    }),
-    (event, data) => {
-      if (event === 'warning') warnings.push(data.message);
-    },
-    async () => '',
-    { detector: fixtureDetector },
-  );
-  try {
+    }));
     await voice.start();
-    hardware.feed(speechFrame, 3);
-    hardware.feed(quietFrame, 260);
+    const speechFrames = endsBeforeReady ? 25 : 150;
+    for (let id = 1; id <= 123; id++)
+      tick(id <= speechFrames ? numberedFrame(id) : Buffer.alloc(960));
     assert.equal(voice.status().state, 'connecting');
-    hardware.feed(recentSpeech, 3);
+    assert.deepEqual(sent, []);
     ready.resolve();
-    await eventually(() => sent.filter((frame) => frame.equals(recentSpeech)).length === 3);
-    assert.equal(voice.status().cloudState, 'active');
-    assert.ok(sent.every((frame) => !frame.equals(speechFrame)));
-    assert.deepEqual(warnings, []);
-  } finally {
-    ready.resolve();
-    await voice.stop();
-  }
-});
+    await ready.promise;
+    for (let id = 124; id <= 330; id++)
+      tick(id <= speechFrames ? numberedFrame(id) : Buffer.alloc(960));
+    assertContinuousFrames(
+      sent,
+      Array.from({ length: speechFrames }, (_, i) => i + 1),
+    );
+  });
+}
 
 test('a pending voice reply outlasts the idle window and reports a response timeout separately', async () => {
   const hardware = simulatedAudio();
@@ -1515,8 +2201,10 @@ test('independent GPT-Live delegations keep their results and a rejected comment
   const results = [answerA.promise, answerB.promise];
   const started = Promise.withResolvers<void>();
   const errors: string[] = [];
+  const busy: boolean[] = [];
   const ready = live.start({
     audio() {},
+    busy: (value) => busy.push(value),
     warning: (error) => errors.push(error.message),
     delegate: async (history) => {
       assert.ok(history.some((item) => item.role === 'user'));
@@ -1545,8 +2233,10 @@ test('independent GPT-Live delegations keep their results and a rejected comment
   await started.promise;
   answerB.resolve('B');
   await new Promise((done) => setImmediate(done));
+  assert.deepEqual(busy, [true]);
   answerA.resolve('🧑'.repeat(400));
   await new Promise((done) => setImmediate(done));
+  assert.deepEqual(busy, [true, false]);
   const commentary = socket.sent.filter((event) => event.type === 'session.commentary.append');
   assert.deepEqual(
     commentary.map((event) => event.delegation_id),
@@ -2004,53 +2694,257 @@ test(
   },
 );
 
-test('a GPT-Live delegation can use delayed transcript fragments and avoids replaying older requests', async () => {
+async function delegatedCall(t: TestContext) {
   const socket = new TestSocket();
   const live = new GptLive({ apiKey: 'fixture' }, () => socket);
-  const requests: string[][] = [];
+  const requests: (readonly VoiceTranscript[])[] = [];
+  const busy: boolean[] = [];
+  let now = 0;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(performance, 'now', () => now);
   const ready = live.start({
     audio() {},
+    busy: (value) => busy.push(value),
     async delegate(history) {
-      requests.push(history.filter(({ role }) => role === 'user').map(({ text }) => text));
-      return '结果';
+      requests.push(history);
+      return history.findLast((turn) => turn.role === 'user')!.text;
     },
     disconnected: assert.fail,
   });
   socket.open();
   socket.message({ type: 'session.started' });
   await ready;
-  const transcript = (text: string, start: number, end: number) =>
-    socket.message({
-      type: 'session.input_transcript.delta',
-      delta: text,
-      start_ms: start,
-      end_ms: end,
-    });
-  const delegate = (id: string, time: number) =>
-    socket.message({
-      type: 'session.delegation.created',
-      offset_ms: time,
-      delegation: { id, target: 'client' },
-    });
-  transcript('上一个问题', 100, 300);
-  delegate('delayed', 9000);
-  transcript('资料', 8680, 8900);
-  transcript('核对', 8300, 8670);
-  await delay(300);
-  assert.deepEqual(requests, [['上一个问题', '核对资料']]);
-  delegate('reused', 11000);
-  await delay(300);
-  assert.equal(requests.length, 1);
-  assert.equal(socket.sent.at(-1)?.delegation_id, 'reused');
-  assert.match(String(socket.sent.at(-1)?.content), /再说一遍/);
-  delegate('absent', 18000);
-  await delay(300);
-  assert.equal(requests.length, 1);
-  assert.equal(socket.sent.at(-1)?.delegation_id, 'absent');
-  assert.match(String(socket.sent.at(-1)?.content), /再说一遍/);
-  const closed = live.close();
-  socket.message({ type: 'session.closed' });
-  await closed;
+  const close = async () => {
+    const closed = live.close();
+    socket.message({ type: 'session.closed' });
+    await closed;
+  };
+  t.after(close);
+  return {
+    requests,
+    busy,
+    close,
+    async advance(ms: number) {
+      now += ms;
+      t.mock.timers.tick(ms);
+      await new Promise((done) => setImmediate(done));
+    },
+    transcript(role: VoiceTranscript['role'], text: string, start: number, end: number) {
+      socket.message({
+        type:
+          role === 'user' ? 'session.input_transcript.delta' : 'session.output_transcript.delta',
+        delta: text,
+        start_ms: start,
+        end_ms: end,
+      });
+    },
+    delegate(id: string, time: number) {
+      socket.message({
+        type: 'session.delegation.created',
+        offset_ms: time,
+        delegation: { id, target: 'client' },
+      });
+    },
+    result(id: string) {
+      return socket.sent.find((event) => event.delegation_id === id)?.content;
+    },
+  };
+}
+
+test('GPT-Live orders interleaved speakers by audio time and waits for late ASR', async (t) => {
+  const call = await delegatedCall(t);
+  call.transcript('user', '上一个问题', 100, 300);
+  call.delegate('delayed', 9000);
+  await call.advance(1200);
+  assert.equal(call.result('delayed'), undefined);
+  call.transcript('user', '资料', 8680, 8900);
+  call.transcript('user', '核对', 8300, 8670);
+  call.transcript('assistant', '好的', 8100, 8200);
+  call.transcript('user', '看这里', 7700, 8000);
+  await call.advance(399);
+  assert.equal(call.result('delayed'), undefined);
+  await call.advance(1);
+  assert.deepEqual(call.requests, [
+    [
+      { role: 'user', text: '上一个问题' },
+      { role: 'user', text: '看这里' },
+      { role: 'assistant', text: '好的' },
+      { role: 'user', text: '核对资料' },
+    ],
+  ]);
+  call.delegate('reused', 11000);
+  call.transcript('user', '迟到的句尾', 8900, 9000);
+  call.delegate('absent', 18000);
+  await call.advance(2000);
+  assert.equal(call.requests.length, 1);
+  assert.match(String(call.result('reused')), /再说一遍/);
+  assert.match(String(call.result('absent')), /再说一遍/);
+});
+
+test('overlapping GPT-Live delegations keep their own question even in reverse offset order', async (t) => {
+  const call = await delegatedCall(t);
+  call.transcript('user', '第一', 100, 200);
+  call.transcript('user', '第二问', 301, 500);
+  call.delegate('second', 550);
+  call.delegate('first', 300);
+  call.delegate('first', 300);
+  await call.advance(900);
+  call.transcript('user', '问', 300, 305);
+  await call.advance(100);
+  assert.equal(call.result('second'), '第二问');
+  assert.equal(call.result('first'), undefined);
+  await call.advance(300);
+  assert.equal(call.result('first'), '第一问');
+  assert.deepEqual(call.requests, [
+    [
+      { role: 'user', text: '第一问' },
+      { role: 'user', text: '第二问' },
+    ],
+    [{ role: 'user', text: '第一问' }],
+  ]);
+});
+
+test('GPT-Live counts pre-delegation quiet time for a settled question', async (t) => {
+  const call = await delegatedCall(t);
+  call.transcript('user', '已转写', 0, 1000);
+  await call.advance(900);
+  call.delegate('settled', 1000);
+  await call.advance(249);
+  assert.equal(call.result('settled'), undefined);
+  await call.advance(1);
+  assert.equal(call.result('settled'), '已转写');
+});
+
+test('GPT-Live waits for a follow-up when settled earlier speech leaves a timeline gap', async (t) => {
+  const call = await delegatedCall(t);
+  call.transcript('user', '第一问', 0, 100);
+  call.transcript('assistant', '好的', 150, 200);
+  await call.advance(900);
+  call.delegate('followup', 1000);
+  await call.advance(900);
+  assert.equal(call.result('followup'), undefined);
+  call.transcript('user', '接着呢', 500, 980);
+  await call.advance(400);
+  assert.equal(call.result('followup'), '接着呢');
+});
+
+test('GPT-Live preserves word spaces and ignores blank deltas for turn and settle boundaries', async (t) => {
+  const call = await delegatedCall(t);
+  call.transcript('user', 'hello', 10, 20);
+  call.transcript('assistant', ' ', 20, 21);
+  call.transcript('user', ' ', 21, 22);
+  call.transcript('user', 'world', 22, 40);
+  call.delegate('words', 100);
+  await call.advance(900);
+  call.transcript('user', ' ', 80, 90);
+  await call.advance(100);
+  assert.deepEqual(call.requests, [[{ role: 'user', text: 'hello world ' }]]);
+});
+
+test('GPT-Live assigns a shared offset to the first delegation and budgets its boundary once', async (t) => {
+  const call = await delegatedCall(t);
+  const text = '字'.repeat(11_997);
+  call.transcript('user', text, 0, 90);
+  call.delegate('owner', 100);
+  call.delegate('duplicate-offset', 100);
+  call.transcript('user', '尾', 100, 105);
+  await call.advance(1000);
+  assert.deepEqual(call.requests, [[{ role: 'user', text: text + '尾' }]]);
+  assert.deepEqual(call.busy, [true]);
+  await call.advance(1000);
+  assert.match(String(call.result('duplicate-offset')), /再说一遍/);
+  assert.deepEqual(call.busy, [true, false]);
+  call.transcript('user', '新', 110, 120);
+  call.delegate('next', 130);
+  await call.advance(1000);
+  assert.deepEqual(call.requests[1], [
+    { role: 'user', text: text + '尾' },
+    { role: 'user', text: '新' },
+  ]);
+});
+
+test('GPT-Live closes a rejected question at the concurrency limit and accepts the next question', async (t) => {
+  const call = await delegatedCall(t);
+  for (let id = 1; id <= 5; id++) {
+    call.transcript('user', String(id), id * 100 - 50, id * 100);
+    call.delegate(String(id), id * 100);
+  }
+  assert.match(String(call.result('5')), /后台仍在处理/);
+  await call.advance(1000);
+  assert.deepEqual(
+    ['1', '2', '3', '4'].map((id) => call.result(id)),
+    ['1', '2', '3', '4'],
+  );
+  assert.deepEqual(call.busy, [true, false]);
+  call.delegate('retry', 550);
+  call.transcript('user', '新问题', 560, 600);
+  call.delegate('next', 600);
+  await call.advance(1000);
+  assert.equal(call.result('next'), '新问题');
+  assert.deepEqual(call.busy, [true, false, true]);
+  await call.advance(1000);
+  assert.match(String(call.result('retry')), /再说一遍/);
+  assert.equal(call.requests.length, 5);
+  assert.deepEqual(call.busy, [true, false, true, false]);
+});
+
+test('an already-aborted GPT-Live collection leaves the question available', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const transcript = new GptLiveTranscript();
+  transcript.append({ role: 'user', text: '原问题', start: 0, end: 100 });
+  const reason = new Error('已取消');
+  await assert.rejects(
+    transcript.collect(100, AbortSignal.abort(reason)),
+    (error) => error === reason,
+  );
+  const retry = transcript.collect(150, new AbortController().signal);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(await retry, [{ role: 'user', text: '原问题' }]);
+});
+
+test('GPT-Live settles dense transcript deltas up to the delegation deadline', async (t) => {
+  const call = await delegatedCall(t);
+  call.delegate('dense', 1000);
+  call.transcript('user', '句首', 0, 1);
+  await call.advance(900);
+  for (let i = 1; i <= 250; i++) call.transcript('user', '字', i, i + 1);
+  for (let i = 0; i < 3; i++) {
+    await call.advance(350);
+    call.transcript('user', '续', 251 + i, 252 + i);
+  }
+  await call.advance(49);
+  assert.equal(call.requests.length, 0);
+  call.transcript('user', '句尾', 999, 1000);
+  await call.advance(1);
+  assert.deepEqual(call.requests, [
+    [{ role: 'user', text: '句首' + '字'.repeat(250) + '续续续句尾' }],
+  ]);
+});
+
+test('GPT-Live keeps bounded text for each offset while future speech evicts old history', async (t) => {
+  const call = await delegatedCall(t);
+  call.transcript('user', '旧'.repeat(10_000), 0, 100);
+  call.transcript('user', '新'.repeat(5000), 100, 200);
+  call.delegate('first', 250);
+  call.transcript('user', '前缀' + '后'.repeat(12_000), 300, 500);
+  call.delegate('second', 550);
+  await call.advance(1000);
+  assert.deepEqual(call.requests, [
+    [{ role: 'user', text: '旧'.repeat(7000) + '新'.repeat(5000) }],
+    [{ role: 'user', text: '后'.repeat(12_000) }],
+  ]);
+});
+
+test('closing GPT-Live while waiting for late text cancels the delegation', async (t) => {
+  const call = await delegatedCall(t);
+  call.delegate('cancelled', 900);
+  await call.advance(800);
+  call.transcript('user', '不应发送', 500, 700);
+  await call.close();
+  await call.advance(2000);
+  assert.equal(call.requests.length, 0);
+  assert.equal(call.result('cancelled'), undefined);
+  assert.deepEqual(call.busy, [true]);
 });
 
 test('effective context changes and replacing the Agent close live transcript scope', async () => {

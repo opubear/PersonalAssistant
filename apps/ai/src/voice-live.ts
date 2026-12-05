@@ -41,14 +41,27 @@ export function voiceInput(
     : history;
 }
 
+/** Retain the IDs most likely to be repeated by a live provider. */
+export function rememberVoiceId(ids: Set<string>, id: string, limit = 512) {
+  if (ids.has(id)) return false;
+  ids.add(id);
+  if (ids.size > limit) ids.delete(ids.values().next().value!);
+  return true;
+}
+
 export interface VoiceLiveEvents {
-  audio(pcm: Buffer): void;
+  /** Queue PCM and report newly inserted preroll, if the caller requests it. */
+  audio(pcm: Buffer, onQueued?: (prerollMs: number) => void): void;
   /** Discard queued output and return its unplayed duration in milliseconds. */
   interruptAudio?(): number;
   busy?(responding: boolean): void;
+  /** A reply showed progress, but the protocol has no explicit end of reply. */
+  replyActivity?(): void;
   transcript?(fragment: VoiceTranscript): void;
   delegate?(history: readonly VoiceTranscript[], signal: AbortSignal): Promise<string>;
   warning?(error: Error): void;
+  protocolError?(kind: 'json' | 'schema' | 'event'): void;
+  providerError?(category: string, code: string | null): void;
   disconnected(error: Error): void;
 }
 
@@ -62,5 +75,8 @@ export interface VoiceLive {
   ): Promise<void>;
   /** Returns whether this frame entered the transport. Audio may be dropped under backpressure. */
   sendAudio(pcm: Buffer): boolean;
-  close(): Promise<void>;
+  /** Local input resumed after assistant output. A delayed transcript alone is not a barge-in. */
+  inputResumedDuringReply?(): void;
+  /** Close immediately when the audio device has failed. */
+  close(discard?: boolean): Promise<void>;
 }

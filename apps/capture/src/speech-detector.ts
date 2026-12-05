@@ -108,6 +108,16 @@ export class SpeechGate {
     this.tail = 0;
   }
 
+  reset() {
+    this.lead = [];
+    this.hits = 0;
+    this.tail = 0;
+  }
+
+  get speaking() {
+    return this.tail > 0;
+  }
+
   close() {
     this.lead = [];
     this.detector.close();
