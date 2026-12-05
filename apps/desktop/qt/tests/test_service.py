@@ -13,7 +13,7 @@ import unittest
 
 
 class Service:
-    def __init__(self, directory):
+    def __init__(self, directory, launch=None, environment_overrides=None):
         # All automatic default-reader requests stay inside the offline fixture.
         commands = Path(directory) / "test-commands"
         commands.mkdir(exist_ok=True)
@@ -23,7 +23,9 @@ class Service:
         codex.chmod(0o700)
         environment = {**os.environ, "PATH": str(commands) + os.pathsep + os.environ.get("PATH", ""),
                        "QIYI_FAKE_CODEX_TRACE": str(Path(directory) / "codex-trace.jsonl")}
-        self.process = subprocess.Popen([os.environ["QIYI_TEST_BACKEND"], "--directory", str(directory), "--no-hotkey"],
+        environment.update(environment_overrides or {})
+        command = launch or [os.environ["QIYI_TEST_BACKEND"]]
+        self.process = subprocess.Popen([*command, "--directory", str(directory), "--no-hotkey"],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=environment)
         self.records = queue.Queue()
         self.saved = []

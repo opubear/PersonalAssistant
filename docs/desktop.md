@@ -179,3 +179,10 @@ JSONL 版本 1 的初始化响应提供问答与读图的提供方列表、读�
 该脚本也运行 Python 服务接口测试；macOS 额外运行 Swift 组件测试，Linux 不调用 Swift。Qt 测试环境变量统一使用 `QIYI_` 前缀；具体参数见 `test-desktop.sh`。自定义启动时，`--data-dir` 指定截图资料目录，`--local-dir` 指定本地个人记忆目录，`--no-hotkey` 禁用快捷键注册。
 
 真实远端服务器、账号和在线模型效果不属于这些离线验证；首次真实截图仍需授予 macOS 权限。
+
+
+## 安装产物的离线验证
+
+`./build-desktop.sh` 在 Linux 生成 `.local/desktop-build/Qiyi-linux`，在 macOS 生成根目录的 `Qiyi.app`。运行 `python3 apps/desktop/qt/tests/smoke_package.py <安装目录或 Qiyi.app>`，可检查 Qt 启动入口、桌面 IPC、屏幕采样、按需 MCP 读图和语音状态。Linux 验证使用合成静音设备进程，macOS 验证语音未提供的状态。脚本使用临时数据目录和合成内容。
+
+Linux 的 `test-desktop.sh` 可通过 Xvfb 检查 X11 采集，并用隔离的 D-Bus 测试授权撤回。`/usr/bin/python3 apps/desktop/qt/tests/test_wayland_screen.py` 检查 GStreamer 对静置和变化测试画面的编码及传输，真实授权、系统桌面和声卡仍需在支持设备上验证。`node --import tsx scripts/benchmark-screen.mjs` 可重测 1080p、4K PNG 处理时的 20 ms 模拟音频节拍。

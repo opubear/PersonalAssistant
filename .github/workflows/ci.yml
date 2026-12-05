@@ -41,7 +41,7 @@ jobs:
       XDG_SESSION_TYPE: x11
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++ qt6-base-dev libx11-dev libxcomposite-dev libxext-dev libxtst6 xvfb dbus-x11
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++ qt6-base-dev libx11-dev libxcomposite-dev libxext-dev libxtst6 xvfb dbus-x11 python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -57,6 +57,8 @@ jobs:
           echo "$PWD/.local/no-swift" >> "$GITHUB_PATH"
       - run: ./test-desktop.sh
       - run: ./build-desktop.sh
+      - run: python3 apps/desktop/qt/tests/smoke_package.py .local/desktop-build/Qiyi-linux
+      - run: /usr/bin/python3 apps/desktop/qt/tests/test_wayland_screen.py
 
   desktop-macos:
     runs-on: macos-latest
@@ -74,3 +76,4 @@ jobs:
       - run: npm ci
       - run: ./test-desktop.sh
       - run: ./build-desktop.sh
+      - run: python3 apps/desktop/qt/tests/smoke_package.py Qiyi.app
