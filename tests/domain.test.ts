@@ -4,6 +4,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fixture, memory, observation, source } from './helpers.js';
+import { DatabaseSync } from 'node:sqlite';
+import { AssistantService } from '../apps/server/src/service.js';
 import { Store } from '../apps/server/src/store.js';
 import type { Extraction } from '../apps/server/src/extractor.js';
 
@@ -346,5 +348,85 @@ test('crashed worker tasks become uncertain failures instead of being re-execute
     assert.match(f.store.need('jobs', job.id).error!, /结果未知/);
   } finally {
     f.store.close();
+  }
+});
+
+test('observation pages read only the selected rows on a reopened v2 database', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'qiyi-observation-pages-'));
+  const path = join(root, 'legacy.sqlite');
+  const count = 2500;
+  let store: Store | undefined = new Store(path);
+  try {
+    const service = new AssistantService(store);
+    assert.deepEqual(await service.dispatch({ method: 'observations.list', params: {} }), {
+      items: [],
+      total: 0,
+    });
+    const initial = store;
+    initial.transaction(() => {
+      for (let index = count - 1; index >= 0; index--) {
+        const id = '00000000-0000-4000-8000-' + String(index).padStart(12, '0');
+        const changed = index < 500 ? '2026-12-02T00:00:00.000Z' : '2026-12-01T00:00:00.000Z';
+        initial.put('observations', id, {
+          ...observation('observation-page-fixture-' + index),
+          id,
+          sourceId: index % 2 === 0 ? 'first' : 'second',
+          analyzedHash: null,
+          contentHash: 'fixture',
+          edited: false,
+          revision: 1,
+          createdAt: changed,
+          updatedAt: changed,
+        });
+      }
+    });
+    const expected = initial.list('observations');
+    initial.close();
+    store = undefined;
+    const old = new DatabaseSync(path);
+    old.exec('DROP INDEX observations_page');
+    old.close();
+    store = new Store(path);
+    const reader = new AssistantService(store);
+    const parse = JSON.parse;
+    let parsedRows = 0;
+    t.mock.method(JSON, 'parse', (value: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+      if (value.includes('"externalId":"observation-page-fixture-')) parsedRows++;
+      return parse(value, reviver);
+    });
+    for (const [offset, limit] of [
+      [0, 4],
+      [497, 9],
+      [2496, 10],
+      [5000, 4],
+    ] as const) {
+      const prior = parsedRows;
+      const result = await reader.dispatch({
+        method: 'observations.list',
+        params: { offset, limit },
+      });
+      const items = expected.slice(offset, offset + limit);
+      assert.deepEqual(result, { items, total: count });
+      assert.equal(parsedRows - prior, items.length);
+    }
+    const inspect = new DatabaseSync(path, { readOnly: true });
+    try {
+      const plan = inspect
+        .prepare(
+          `EXPLAIN QUERY PLAN
+        SELECT body FROM records INDEXED BY observations_page WHERE kind = 'observations'
+        ORDER BY COALESCE(json_extract(body, '$.updatedAt'), json_extract(body, '$.lastSeenAt')) DESC, id
+        LIMIT 10 OFFSET 497
+      `,
+        )
+        .all();
+      assert.match(JSON.stringify(plan), /USING INDEX observations_page/);
+      assert.doesNotMatch(JSON.stringify(plan), /USE TEMP B-TREE/);
+    } finally {
+      inspect.close();
+    }
+  } finally {
+    store?.close();
+    await rm(root, { recursive: true, force: true });
   }
 });

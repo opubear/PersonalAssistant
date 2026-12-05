@@ -63,10 +63,7 @@ export class AssistantService {
       'observations.import': ({ sourceId, observations }) =>
         this.data.importObservations(sourceId, observations),
       'observations.get': ({ id }) => this.store.need('observations', id),
-      'observations.list': ({ offset, limit }) => {
-        const items = this.store.list('observations');
-        return { items: items.slice(offset, offset + limit), total: items.length };
-      },
+      'observations.list': ({ offset, limit }) => store.observationPage(offset, limit),
       'observations.update': ({ id, revision, ...input }) =>
         this.data.updateObservation(id, revision, input),
       'observations.delete': ({ id, revision }) => {

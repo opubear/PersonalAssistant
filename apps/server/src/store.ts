@@ -24,6 +24,8 @@ export interface Collections {
   devices: Device;
   analysis: AnalysisRun;
 }
+const recordOrderTime = "COALESCE(json_extract(body, '$.updatedAt'), json_extract(body, '$.lastSeenAt'))";
+
 export type ImportKey = { observationId: string | null; hash: string };
 
 /** SQL owns atomicity and deduplication; validated domain documents own their schema. */
@@ -44,6 +46,8 @@ export class Store {
         kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL CHECK(json_valid(body)),
         PRIMARY KEY(kind, id)
       );
+      CREATE INDEX IF NOT EXISTS observations_page ON records (${recordOrderTime} DESC, id)
+        WHERE kind = 'observations';
       CREATE TABLE IF NOT EXISTS import_keys (
         source_id TEXT NOT NULL, external_id TEXT NOT NULL, observation_id TEXT, hash TEXT NOT NULL,
         PRIMARY KEY(source_id, external_id)
@@ -101,10 +105,29 @@ export class Store {
   list<K extends keyof Collections>(kind: K): Collections[K][] {
     const rows = this.db
       .prepare(
-        "SELECT body FROM records WHERE kind = ? ORDER BY COALESCE(json_extract(body, '$.updatedAt'), json_extract(body, '$.lastSeenAt')) DESC, id",
+        `SELECT body FROM records WHERE kind = ? ORDER BY ${recordOrderTime} DESC, id`,
       )
       .all(kind) as { body: string }[];
     return rows.map((row) => JSON.parse(row.body) as Collections[K]);
+  }
+
+  observationPage(offset: number, limit: number): { items: Observation[]; total: number } {
+    // One statement keeps the count and page on the same snapshot, even for an empty page.
+    const rows = this.db.prepare(`
+      SELECT page.body, counts.total
+      FROM (SELECT COUNT(*) AS total FROM records WHERE kind = 'observations') counts
+      LEFT JOIN (
+        SELECT body, id, ${recordOrderTime} AS ordered_at
+        FROM records INDEXED BY observations_page WHERE kind = 'observations'
+        ORDER BY ordered_at DESC, id
+        LIMIT ? OFFSET ?
+      ) page ON 1 = 1
+      ORDER BY page.ordered_at DESC, page.id
+    `).all(limit, offset) as { body: string | null; total: number }[];
+    return {
+      items: rows.flatMap(({ body }) => body === null ? [] : [JSON.parse(body) as Observation]),
+      total: rows[0]!.total,
+    };
   }
 
   put<K extends keyof Collections>(kind: K, id: string, value: Collections[K]): Collections[K] {
