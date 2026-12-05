@@ -1607,6 +1607,9 @@ for await (const line of readline.createInterface({input:process.stdin})) {
     else if (provider === 'codex') emit({id:'approval',method:'item/commandExecution/requestApproval'});
     else if (provider === 'pi') emit({id:'approval',type:'extension_ui_request',method:'confirm'});
     else emit({id:'approval',method:'session/request_permission',params:{options:[]}});
+  } else if (r.id === 'approval' && ['accept','decline'].includes(r.result?.decision)) {
+    emit({method:'item/completed', params:{threadId:'t', turnId:String(count), item:{type:'agentMessage',text:r.result.decision}}});
+    emit({method:'turn/completed', params:{threadId:'t',turn:{id:String(count),status:'completed'}}});
   } else if (['turn/interrupt','abort','session/cancel'].includes(method)) {
     if (provider === 'codex' && (r.params.turnId !== '1' || r.params.threadId !== 't')) process.exit(7);
     if (provider === 'dsh' && (r.id || r.params.sessionId !== 't')) process.exit(8);
@@ -2226,5 +2229,110 @@ test('voice settings are created once and reread from the local config without o
     assert.equal(await readFile(path, 'utf8'), invalid);
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('screen voice cancellation retires only its pending interaction and leaves typed questions available', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'qiyi-screen-interaction-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const fixture = join(root, 'fake-agent.mjs');
+  await writeFile(fixture, cliCancellationFixture);
+  await writeFile(
+    join(root, 'agent-settings.json'),
+    JSON.stringify({
+      provider: 'codex',
+      executable: process.execPath,
+      arguments: [fixture, 'codex'],
+      basePrompt: '',
+    }),
+  );
+  const image = PNG.sync.write({ width: 1, height: 1, data: Buffer.from([50, 0, 0, 255]) });
+  const hardware = simulatedAudio();
+  const events: { name: string; data: Record<string, unknown> }[] = [];
+  let callbacks!: VoiceLiveEvents;
+  const service = new CaptureService(
+    root,
+    {
+      onShortcut() {},
+      onWarning() {},
+      onStatusChanged() {},
+      async initialize() {},
+      async close() {},
+      async status() {
+        assert.fail();
+      },
+      async requestPermission() {
+        assert.fail();
+      },
+      async capture() {
+        assert.fail();
+      },
+      openScreen: () => ({ capture: async () => image, close: async () => {} }),
+    },
+    (name, data) => events.push({ name, data }),
+    false,
+    hardware.platform,
+    () => ({
+      sampleRate: 24_000,
+      sendAudio: () => true,
+      async close() {},
+      async start(value) {
+        callbacks = value;
+      },
+    }),
+  );
+  try {
+    const { id } = (await service.dispatch('screen/start', { context: 'direct' })) as {
+      id: string;
+    };
+    await service.dispatch('voice/start', { screenSessionId: id });
+    for (let i = 0; i < 30; i++) hardware.feed(voicedFrame(i));
+    await eventually(() => !!callbacks);
+    const turn = new AbortController();
+    const delegated = assert.rejects(
+      callbacks.delegate!([{ role: 'user', text: '取消我' }], turn.signal),
+    );
+    await eventually(() => events.some(({ name }) => name === 'interaction'));
+    const interaction = events.find(({ name }) => name === 'interaction')!.data;
+    turn.abort();
+    assert.deepEqual(
+      events.filter(({ name }) => name === 'interactionCancelled').map(({ data }) => data),
+      [{ ids: [interaction.id] }],
+    );
+    await assert.rejects(
+      service.dispatch('interaction/respond', { id: interaction.id, kind: 'cancelled' }),
+      /已结束/,
+    );
+    await delegated;
+    assert.deepEqual(await service.dispatch('screen/ask', { sessionId: id, text: '下一问' }), {
+      response: 'next',
+      frameIds: [1],
+    });
+    assert.equal(events.filter(({ name }) => name === 'interactionCancelled').length, 1);
+    const progress = events.filter(({ name, data }) => name === 'screenProgress' && data.text);
+    assert.ok(progress.length > 0);
+    assert.ok(progress.every(({ data }) => data.sessionId === id && data.text === 'next'));
+    await service.dispatch('screen/stop');
+    for (const choice of ['accept', 'decline']) {
+      const baseline = events.length;
+      const session = (await service.dispatch('screen/start', { context: 'direct' })) as {
+        id: string;
+      };
+      const answer = service.dispatch('screen/ask', { sessionId: session.id, text: choice });
+      await eventually(() => events.slice(baseline).some(({ name }) => name === 'interaction'));
+      const nextInteraction = events
+        .slice(baseline)
+        .find(({ name }) => name === 'interaction')!.data;
+      await service.dispatch('interaction/respond', {
+        id: nextInteraction.id,
+        kind: 'choice',
+        value: choice,
+      });
+      assert.deepEqual(await answer, { response: choice, frameIds: [1] });
+      await service.dispatch('screen/stop');
+    }
+    assert.equal(events.filter(({ name }) => name === 'interactionCancelled').length, 1);
+  } finally {
+    await service.close();
   }
 });

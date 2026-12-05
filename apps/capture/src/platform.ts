@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import type { ScreenSource } from './screen-session.js';
+import { ScreenCaptureEnded, type ScreenSource } from './screen-session.js';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicWrite, messageOf } from './files.js';
@@ -53,6 +53,33 @@ const unavailable = (platform: string): PlatformStatus => ({
   message: '',
 });
 
+export function capturePlatform(
+  platform: string,
+  directory: string,
+  { linuxHelper, nativeHelper }: { linuxHelper: string; nativeHelper: string },
+): CapturePlatform {
+  if (platform === 'linux') return new LinuxPlatform(directory, linuxHelper);
+  if (platform === 'darwin') return new MacOSPlatform(directory, nativeHelper);
+  const message = `当前平台（${platform === 'win32' ? 'Windows' : platform}）未提供原生截图、快捷键和屏幕共享。`;
+  const status = { ...unavailable(platform === 'win32' ? 'Windows' : platform), message };
+  return {
+    onShortcut() {},
+    onWarning() {},
+    onStatusChanged() {},
+    async initialize() {},
+    async status() {
+      return { ...status };
+    },
+    async requestPermission() {
+      throw new Error(message);
+    },
+    async capture() {
+      throw new Error(message);
+    },
+    async close() {},
+  };
+}
+
 export class LinuxPlatform implements CapturePlatform {
   onShortcut: (receipt?: ScreenshotReceipt) => void = () => {};
   onWarning = (_message: string) => {};
@@ -61,6 +88,7 @@ export class LinuxPlatform implements CapturePlatform {
   private usesX11 = false;
   private watcher?: JsonlProcess;
   private operations = new Map<AbortController, Promise<void>>();
+  private screens = new Set<() => Promise<void>>();
   private busy = false;
   private closed = false;
   constructor(
@@ -131,29 +159,38 @@ export class LinuxPlatform implements CapturePlatform {
     return this.captureWindow(undefined, signal);
   }
   openScreen(): ScreenSource {
-    const wayland =
-      process.env.XDG_SESSION_TYPE === 'wayland' ||
-      (process.env.XDG_SESSION_TYPE !== 'x11' && !!process.env.WAYLAND_DISPLAY);
-    if (!wayland)
-      return {
-        capture: async (signal) => screenBytes(await this.run(['capture', '--screen'], signal)),
-        close: async () => {},
-      };
     let stream: JsonlProcess | undefined;
+    let failure: ScreenCaptureEnded | undefined;
+    const close = async () => {
+      this.screens.delete(close);
+      failure ??= new ScreenCaptureEnded('屏幕共享已停止。');
+      await stream?.close();
+    };
+    this.screens.add(close);
     return {
       capture: async (signal) => {
         signal.throwIfAborted();
+        if (failure) throw failure;
+        if (this.closed) throw new ScreenCaptureEnded('平台服务已停止。');
         if (!stream) {
           stream = new JsonlProcess(this.helper, ['share-screen'], this.directory);
-          stream.onEvent = (record) => {
-            if (record.error) stream?.fail(new Error(String(record.error)));
+          const connection = stream;
+          connection.onEvent = (record) => {
+            if (record.error) connection.fail(new Error(String(record.error)));
+          };
+          connection.onFailure = (error) => {
+            failure ??= new ScreenCaptureEnded(error.message);
           };
         }
-        return screenBytes(await stream.rpc('frame', {}, 125_000));
+        try {
+          const frame = await stream.rpc('frame', {}, 125_000);
+          signal.throwIfAborted();
+          return frame.unchanged === true ? undefined : screenBytes(frame);
+        } catch (error) {
+          throw failure ?? error;
+        }
       },
-      close: async () => {
-        await stream?.close();
-      },
+      close,
     };
   }
   private x11Window(value: JsonRecord): X11Window {
@@ -274,7 +311,11 @@ export class LinuxPlatform implements CapturePlatform {
     const operations = [...this.operations.values()];
     for (const operation of this.operations.keys()) operation.abort();
     this.value.shortcutRegistered = false;
-    await Promise.all([...operations, this.watcher?.close()]);
+    await Promise.all([
+      ...operations,
+      this.watcher?.close(),
+      ...[...this.screens].map((close) => close()),
+    ]);
   }
 }
 
@@ -284,6 +325,7 @@ export class MacOSPlatform implements CapturePlatform {
   onWarning = (_message: string) => {};
   onStatusChanged = (_status: PlatformStatus) => {};
   private connection?: JsonlProcess;
+  private screens = new Set<() => Promise<void>>();
   constructor(
     readonly directory: string,
     readonly executable: string,
@@ -314,12 +356,54 @@ export class MacOSPlatform implements CapturePlatform {
     return (await this.connection!.rpc('permissions/request', { kind })) as PlatformStatus;
   }
   openScreen(): ScreenSource {
+    let stream: JsonlProcess | undefined;
+    let closed = false;
+    let initialized: Promise<unknown> | undefined;
+    let failure: ScreenCaptureEnded | undefined;
+    const close = async () => {
+      closed = true;
+      this.screens.delete(close);
+      await stream?.close();
+    };
+    this.screens.add(close);
     return {
       capture: async (signal) => {
         signal.throwIfAborted();
-        return screenBytes(await this.connection!.rpc('screen/frame'));
+        if (failure) throw failure;
+        if (closed) throw new ScreenCaptureEnded('屏幕共享已停止。');
+        if (!stream) {
+          // The screen-only helper can be terminated during a native snapshot
+          // without closing the window screenshot and shortcut connection.
+          stream = new JsonlProcess(
+            this.executable,
+            ['--directory', this.directory, '--no-hotkey'],
+            this.directory,
+          );
+          stream.onFailure = (error) => {
+            if (!closed) failure ??= new ScreenCaptureEnded(error.message);
+          };
+          initialized = stream.rpc('initialize').catch(async (error) => {
+            failure ??= new ScreenCaptureEnded(messageOf(error));
+            await close();
+            throw failure;
+          });
+        }
+        try {
+          await initialized;
+          signal.throwIfAborted();
+          const result = await stream.rpc('screen/frame', {}, 30_000);
+          signal.throwIfAborted();
+          return screenBytes(result);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (failure) throw failure;
+          const status = await stream.rpc('permissions/status').catch(() => undefined);
+          signal.throwIfAborted();
+          if (failure || closed || status?.screenCapture === false) throw new ScreenCaptureEnded(messageOf(error));
+          throw error;
+        }
       },
-      close: async () => {},
+      close,
     };
   }
   async capture() {
@@ -328,7 +412,7 @@ export class MacOSPlatform implements CapturePlatform {
     return result as ScreenshotReceipt;
   }
   async close() {
-    await this.connection?.close();
+    await Promise.all([this.connection?.close(), ...[...this.screens].map((close) => close())]);
   }
 }
 

@@ -2,7 +2,6 @@ import { PNG } from 'pngjs';
 import { maximumImageBytes, pngSignature } from './knowledge-store.js';
 
 export interface ScreenSample {
-  png: Buffer;
   width: number;
   height: number;
   preview: { width: number; height: number; data: Buffer };
@@ -28,7 +27,7 @@ export function sampleScreen(png: Buffer): ScreenSample {
       image.data.copy(data, (y * width + x) * 4, source, source + 4);
     }
   }
-  return { png, width: image.width, height: image.height, preview: { width, height, data } };
+  return { width: image.width, height: image.height, preview: { width, height, data } };
 }
 
 // Look at the entire screen for large changes, or at smaller regions for

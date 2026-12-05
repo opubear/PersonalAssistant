@@ -12,6 +12,15 @@ except (ImportError, ValueError) as exc:
     sys.exit(f"Wayland 屏幕共享需要系统 Python GI 和 GStreamer：{exc}")
 
 
+class ScreenStreamEnded(RuntimeError):
+    pass
+
+
+def frame_pixels(sample):
+    buffer = sample.get_buffer()
+    return (sample.get_caps().to_string(), buffer.extract_dup(0, buffer.get_size()))
+
+
 def latest_sample(pipeline, sink):
     # Static screens may produce no new buffers. Reuse the latest sample only
     # while the portal session and its PipeWire source are still alive.
@@ -19,7 +28,7 @@ def latest_sample(pipeline, sink):
     while True:
         event = pipeline.get_bus().pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS)
         if event:
-            raise RuntimeError(event.parse_error()[0].message if event.type == Gst.MessageType.ERROR else "屏幕流已结束。")
+            raise ScreenStreamEnded(event.parse_error()[0].message if event.type == Gst.MessageType.ERROR else "屏幕流已结束。")
         sample = sink.get_property("last-sample")
         if sample is not None:
             return sample
@@ -39,6 +48,29 @@ def encode(sample, input_source, output_sink):
     if not 0 < size <= 20 * 1024 * 1024:
         raise RuntimeError("屏幕截图为空或超过 20 MB。")
     return {"png": base64.b64encode(buffer.extract_dup(0, size)).decode("ascii")}
+
+
+class FrameEncoder:
+    def __init__(self, pipeline):
+        self.pipeline = pipeline
+        self.pixels = pipeline.get_by_name("pixels")
+        self.output = pipeline.get_by_name("encoded")
+        self.previous = None
+
+    def read(self, sample):
+        current = frame_pixels(sample)
+        if current == self.previous:
+            return {"unchanged": True}
+        try:
+            result = encode(sample, self.pixels, self.output)
+        except RuntimeError:
+            # Flush a late encoded sample before the next request enters appsrc.
+            for state in (Gst.State.READY, Gst.State.PLAYING):
+                if self.pipeline.set_state(state) == Gst.StateChangeReturn.FAILURE:
+                    raise ScreenStreamEnded("无法重新启动 PNG 编码器。")
+            raise
+        self.previous = current
+        return result
 
 
 def main(node, serial):
@@ -64,16 +96,17 @@ def main(node, serial):
             if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                 raise RuntimeError("无法打开屏幕流或 PNG 编码器。")
         screen = stream.get_by_name("screen")
-        pixels = encoder.get_by_name("pixels")
-        output = encoder.get_by_name("encoded")
+        frames = FrameEncoder(encoder)
         for line in sys.stdin:
             request = json.loads(line)
             try:
-                result = encode(latest_sample(stream, screen), pixels, output)
+                result = frames.read(latest_sample(stream, screen))
                 print(json.dumps({"id": request["id"], "result": result}), flush=True)
-            except Exception as error:
-                print(json.dumps({"id": request["id"], "error": {"message": str(error)}}), flush=True)
+            except ScreenStreamEnded as error:
+                print(json.dumps({"error": str(error)}), flush=True)
                 return
+            except RuntimeError as error:
+                print(json.dumps({"id": request["id"], "error": {"message": str(error)}}), flush=True)
     finally:
         encoder.set_state(Gst.State.NULL)
         stream.set_state(Gst.State.NULL)

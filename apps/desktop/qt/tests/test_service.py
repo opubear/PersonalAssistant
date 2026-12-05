@@ -241,6 +241,11 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(state["reader"]["configured"])
         self.assertEqual(state["reader"]["configuration"]["model"], "gpt-6-luna")
         self.assertEqual(state["reader"]["configuration"]["reasoningEffort"], "medium")
+        self.assertEqual(state["protocolVersion"], 1)
+        self.assertEqual(state["agentProviders"], ["codex", "openai", "deepseek", "pi", "dsh"])
+        self.assertEqual(state["readerDefaults"], state["reader"]["configuration"])
+        self.assertIsInstance(state["screen"]["supported"], bool)
+        self.assertIsInstance(state["voice"]["supported"], bool)
         trace = Path(self.directory.name) / "codex-trace.jsonl"
         self.assertFalse(trace.exists(), "Initialization must not start a model")
         item = self.add_image()

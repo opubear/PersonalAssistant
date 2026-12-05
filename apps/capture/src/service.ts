@@ -66,6 +66,7 @@ export class CaptureService {
   private closing = false;
   private closed?: Promise<void>;
   private screen?: ScreenSession;
+  private screenStarting?: AbortController;
   private readonly voice: VoiceSession;
   private readonly voiceLog: VoiceLog;
   constructor(
@@ -133,16 +134,23 @@ export class CaptureService {
           };
           this.warning(error);
         }
+        const permissions = await this.platform.status();
         return {
           protocolVersion: 1,
           directory: this.directory,
-          permissions: await this.platform.status(),
+          permissions,
           configuration,
           agentProviders,
           readerDefaults: defaultReaderConfiguration(),
           reader,
           voice: this.voice.status(),
-          screen: this.screen?.status() ?? { state: 'stopped' },
+          screen: this.platform.openScreen
+            ? { ...(this.screen?.status() ?? { state: 'stopped' }), supported: true }
+            : {
+                state: 'stopped',
+                supported: false,
+                reason: permissions.message || '当前平台不支持屏幕协作。',
+              },
         };
       }
       case 'permissions/status':
@@ -223,6 +231,7 @@ export class CaptureService {
       case 'screen/start':
         return this.startScreen(params);
       case 'screen/stop': {
+        this.screenStarting?.abort(new Error('屏幕协作已停止。'));
         const screen = this.screen;
         if (screen) {
           const voice =
@@ -278,25 +287,44 @@ export class CaptureService {
     }
   }
   private async startScreen(params: Record<string, unknown>) {
-    if (this.screen && this.screen.status().state !== 'stopped')
+    if (
+      (this.screenStarting && !this.screenStarting.signal.aborted) ||
+      (this.screen && this.screen.status().state !== 'stopped')
+    )
       throw new Error('屏幕协作已经开始。');
-    if (!this.platform.openScreen) throw new Error('当前平台不支持屏幕共享。');
+    const starting = new AbortController();
+    const cancelled = Promise.withResolvers<never>();
+    const cancel = () => cancelled.reject(starting.signal.reason);
+    starting.signal.addEventListener('abort', cancel, { once: true });
+    this.screenStarting = starting;
+    try {
+      await Promise.race([this.initialized, cancelled.promise]);
+      starting.signal.throwIfAborted();
+    } finally {
+      starting.signal.removeEventListener('abort', cancel);
+      if (this.screenStarting === starting) this.screenStarting = undefined;
+    }
+    if (!this.platform.openScreen)
+      throw new Error((await this.platform.status()).message || '当前平台不支持屏幕共享。');
     const options = screenOptions.parse(params);
     const group = randomUUID();
     const configuration = loadConfiguration(this.directory) ?? defaultConfiguration();
     const reader = options.context === 'summary' ? this.readerConfiguration() : undefined;
     const context = reader
-      ? new SummaryScreenContext(() => this.makeSession(reader, group, false))
+      ? new SummaryScreenContext(
+          () => this.makeSession(reader, group, false),
+          (error) => this.warning(new Error(`屏幕概述预取已暂停：${messageOf(error)}`)),
+        )
       : directScreenContext;
     const source = this.platform.openScreen();
-    const session = new ScreenSession(
-      group,
-      options,
-      source,
-      this.makeSession(configuration, group, false),
-      context,
-      this.emit,
-    );
+    let chat: ManagedConversation;
+    try {
+      chat = this.makeSession(configuration, group, false);
+    } catch (error) {
+      await source.close();
+      throw error;
+    }
+    const session = new ScreenSession(group, options, source, chat, context, this.emit);
     this.screen = session;
     return session.start();
   }
@@ -710,6 +738,7 @@ export class CaptureService {
   close(): Promise<void> {
     if (this.closed) return this.closed;
     this.closing = true;
+    this.screenStarting?.abort(new Error('服务正在退出。'));
     this.stopAgent();
     this.stopReader();
     this.closed = (async () => {

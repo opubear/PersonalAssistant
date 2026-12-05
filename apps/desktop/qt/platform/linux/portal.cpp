@@ -10,6 +10,8 @@
 #include <QDBusVariant>
 #include <QDBusUnixFileDescriptor>
 #include <QProcess>
+#include <cstdio>
+#include <memory>
 #include <fcntl.h>
 #include <unistd.h>
 #include <QFile>
@@ -156,6 +158,10 @@ void PortalDesktop::capture() {
 }
 
 void PortalDesktop::shareScreen() {
+    if (property(screencast, "version") == 0) {
+        fail("当前 Wayland 桌面未提供 ScreenCast portal，请安装并启用对应桌面的 portal 后端。");
+        return;
+    }
     watchPortalService();
     if (!registerApplication()) return;
     new PortalRequest(screencast, "CreateSession", {}, {{"session_handle_token", token()}},
@@ -180,6 +186,7 @@ void PortalDesktop::shareScreen() {
 void PortalDesktop::screenClosed(const QVariantMap &) { fail("系统已结束屏幕共享。"); }
 
 void PortalDesktop::openScreenStream(const QVariantMap &result) {
+    if (failed_) return;
     const auto streams = result.value("streams").value<QDBusArgument>();
     uint node = 0;
     QVariantMap properties;
@@ -198,7 +205,25 @@ void PortalDesktop::openScreenStream(const QVariantMap &result) {
     // Keep the portal owner's bus connection alive. The child receives only the
     // selected PipeWire remote and serves frame requests on the original pipes.
     auto *reader = new QProcess(this);
-    reader->setProcessChannelMode(QProcess::ForwardedChannels);
+    reader_ = reader;
+    reader->setProcessChannelMode(QProcess::ForwardedErrorChannel);
+    auto pending = std::make_shared<QByteArray>();
+    auto scanned = std::make_shared<qsizetype>(0);
+    const auto forward = [this, reader, pending, scanned] {
+        if (failed_) return;
+        pending->append(reader->readAllStandardOutput());
+        qsizetype start = 0;
+        for (qsizetype end; (end = pending->indexOf('\n', *scanned)) >= 0; ) {
+            if (end - start > 32 * 1024 * 1024) { fail("屏幕流响应过大。"); return; }
+            std::fwrite(pending->constData() + start, 1, end + 1 - start, stdout);
+            *scanned = start = end + 1;
+        }
+        std::fflush(stdout);
+        pending->remove(0, start);
+        *scanned = pending->size();
+        if (pending->size() > 32 * 1024 * 1024) fail("屏幕流响应过大。");
+    };
+    connect(reader, &QProcess::readyReadStandardOutput, this, forward);
     reader->setInputChannelMode(QProcess::ForwardedInputChannel);
     reader->setChildProcessModifier([remoteFd = remote.value()] {
         if (dup2(remoteFd.fileDescriptor(), 3) < 0 || fcntl(3, F_SETFD, 0) < 0) _exit(126);
@@ -207,7 +232,10 @@ void PortalDesktop::openScreenStream(const QVariantMap &result) {
         if (error == QProcess::FailedToStart) fail("无法启动屏幕流读取程序：" + reader->errorString());
     });
     connect(reader, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-            [](int code, QProcess::ExitStatus) { QCoreApplication::exit(code); });
+            [this, forward](int code, QProcess::ExitStatus) {
+                forward();
+                if (!failed_) QCoreApplication::exit(code);
+            });
     reader->start("/usr/bin/python3", {QCoreApplication::applicationDirPath() + "/wayland-screen.py",
                                        QString::number(node), properties.value("pipewire-serial").toString()});
 }
@@ -283,6 +311,15 @@ void PortalDesktop::watchPortalService() {
     });
 }
 void PortalDesktop::fail(const QString &message) {
+    if (failed_) return;
+    failed_ = true;
+    if (reader_) {
+        reader_->disconnect(this);
+        if (reader_->state() != QProcess::NotRunning) {
+            reader_->kill();
+            reader_->waitForFinished(1000);
+        }
+    }
     emit_({{"error", message}});
     QCoreApplication::exit(1);
 }

@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
@@ -62,7 +64,7 @@ test('screen comparison filters noise, distinguishes localized changes, and acce
   assert.throws(() => screenOptions.parse({ comparison: 'unknown' }));
 });
 
-test('sampling compares consecutive captures, never overlaps, and continues during a pinned model turn', async (t) => {
+test('sampling compares accepted frames, never overlaps, and continues during a pinned model turn', async (t) => {
   const originals = [0, 0, 15, 30, 249, 1, 249, 1, 249].map((color) => png(16, 16, 0, color));
   const ids: number[] = [];
   let captures = 0,
@@ -99,8 +101,8 @@ test('sampling compares consecutive captures, never overlaps, and continues duri
   const answer = session.ask('what is on the initial screen?');
   assert.throws(() => session.ask('another turn'), /上一条/);
   const deadline = AbortSignal.timeout(5000);
-  while (captures < 9) await delay(5, undefined, { signal: deadline });
-  assert.deepEqual(ids, [1, 2, 3, 4, 5, 6]);
+  while (captures < 9 || ids.length < 7) await delay(5, undefined, { signal: deadline });
+  assert.deepEqual(ids, [1, 2, 3, 4, 5, 6, 7]);
   const prompt = await submitted.promise;
   assert.equal(prompt.images?.length, 1);
   const path = prompt.images![0]!.path;
@@ -212,6 +214,7 @@ test('a summary-only turn uses the main model once and exposes pinned originals 
     assert.match(prompt.text, /summary-1/);
     assert.equal(prompt.responseFormat, undefined);
     assert.deepEqual(prompt.images, []);
+    assert.deepEqual(await readdir(directory), []);
     answers++;
     if (answers === 2) {
       const result = await read(2);
@@ -298,4 +301,213 @@ test('API main chat can answer summaries directly or request a specific image vi
   );
   for (let i = 0; i < 3; i++) assert.equal(await harness.answer(turn, scope), 'done');
   assert.equal(round, 4);
+});
+
+test('prefetch replaces a foreground reader cancelled during startup', async () => {
+  const frame = { id: 1, capturedAt: 'now', png: png() };
+  const starting = Promise.withResolvers<void>();
+  const startup = Promise.withResolvers<void>();
+  let count = 0;
+  const context = new SummaryScreenContext(() => {
+    const reader = agent(async () => 'recovered');
+    if (++count === 1) {
+      reader.start = async () => {
+        starting.resolve();
+        await startup.promise;
+      };
+      reader.stop = () => startup.reject(new Error('stopped during startup'));
+    }
+    return reader;
+  });
+  const foreground = new AbortController();
+  const background = new AbortController();
+  const question = context.prepare(
+    new ScreenTurn('question', [frame], '', foreground.signal),
+    agent(async () => ''),
+  );
+  await starting.promise;
+  const prefetch = context.observe([frame], background.signal);
+  foreground.abort();
+  await assert.rejects(question, { name: 'AbortError' });
+  await prefetch;
+  assert.equal(count, 2);
+  assert.equal((frame as { summary?: string }).summary, 'recovered');
+});
+
+test('missing summaries use two readers and retain capture order', async () => {
+  const frames = Array.from({ length: 4 }, (_, i) => ({
+    id: i + 1,
+    capturedAt: 'now',
+    png: png(),
+  }));
+  let active = 0;
+  let peak = 0;
+  let reads = 0;
+  const context = new SummaryScreenContext(() =>
+    agent(async ({ images }) => {
+      reads++;
+      peak = Math.max(peak, ++active);
+      await delay(20);
+      active--;
+      return images![0]!.path.match(/frame-\d/)![0];
+    }),
+  );
+  const chat = agent(async () => '');
+  const turn = new ScreenTurn('question', frames, '', new AbortController().signal);
+  const coldStart = performance.now();
+  const { text } = await context.prepare(turn, chat);
+  const coldMs = performance.now() - coldStart;
+  const warmStart = performance.now();
+  await context.prepare(turn, chat);
+  console.log('screen reader timing', { coldMs, warmMs: performance.now() - warmStart });
+  assert.match(text, /frame-1.*frame-2.*frame-3.*frame-4/);
+  assert.equal(peak, 2);
+  assert.equal(reads, 4);
+});
+
+test('slow cumulative changes publish every fourth one-percent step and retain four accepted frames', async (t) => {
+  const originals = Array.from({ length: 21 }, (_, changed) => {
+    const data = Buffer.alloc(100 * 20 * 4, 255);
+    for (let y = 0; y < 20; y++) data.fill(0, y * 400, y * 400 + 4 * changed);
+    return PNG.sync.write({ width: 100, height: 20, data });
+  });
+  let sampled = 0;
+  const accepted: number[] = [];
+  const session = new ScreenSession(
+    'cumulative',
+    { ...screenOptions.parse({ context: 'direct' }), intervalMs: 5 },
+    {
+      async capture() {
+        return originals[Math.min(sampled++, originals.length - 1)]!;
+      },
+      async close() {},
+    },
+    agent(async (prompt) => {
+      assert.equal(prompt.images?.length, 4);
+      const bytes = prompt.images!.map(({ path }) => readFileSync(path));
+      assert.deepEqual(bytes, [originals[20], originals[16], originals[12], originals[8]]);
+      return 'done';
+    }),
+    directScreenContext,
+    (name) => {
+      if (name === 'screenFrame') accepted.push(sampled - 1);
+    },
+  );
+  t.after(() => session.stop());
+  await session.start();
+  const watchdog = AbortSignal.timeout(5000);
+  while (sampled < 25) await delay(5, undefined, { signal: watchdog });
+  assert.deepEqual(accepted, [0, 4, 8, 12, 16, 20]);
+  assert.deepEqual(await session.ask('details'), { response: 'done', frameIds: [3, 4, 5, 6] });
+  await session.stop();
+  assert.throws(() => session.ask('ended'), /请先开始/);
+});
+
+test('a bad frame can recover, overruns yield between captures and persistent failure stops', async (t) => {
+  const times: number[] = [];
+  const frames: number[] = [];
+  const stopped = Promise.withResolvers<string>();
+  let closed = 0;
+  const session = new ScreenSession(
+    'recover',
+    { ...screenOptions.parse({ context: 'direct' }), intervalMs: 25 },
+    {
+      async capture(signal) {
+        times.push(performance.now());
+        if (times.length === 2) return Buffer.from('bad PNG');
+        if (times.length >= 5) throw new Error('unavailable');
+        await delay(40, undefined, { signal });
+        return png(16, 16, 0, times.length * 30);
+      },
+      async close() {
+        closed++;
+      },
+    },
+    agent(async () => ''),
+    directScreenContext,
+    (name, data) => {
+      if (name === 'screenFrame') frames.push(Number(data.id));
+      if (name === 'screenState' && data.state === 'stopped') stopped.resolve(String(data.reason));
+    },
+  );
+  t.after(() => session.stop());
+  await session.start();
+  assert.equal(await stopped.promise, 'unavailable');
+  assert.deepEqual(frames, [1, 2, 3]);
+  assert.equal(times.length, 7);
+  assert.ok(times[2]! - times[1]! >= 90);
+  assert.ok(times[3]! - times[2]! >= 60);
+  assert.ok(times[6]! - times[5]! >= 180);
+  assert.equal(closed, 1);
+});
+
+test('the next process reclaims private screenshot files after an abrupt exit', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'qiyi-screenshot-reclamation-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const module = new URL('../apps/capture/src/screen-temporary.ts', import.meta.url).href;
+  const invoke = (code: string) =>
+    execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], {
+      encoding: 'utf8',
+      env: { ...process.env, TMPDIR: root },
+    }).trim();
+  const script = `import { screenTemporaryDirectory } from ${JSON.stringify(module)};
+    import { writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    const directory = screenTemporaryDirectory();
+    writeFileSync(join(directory, 'frame-1.png'), 'synthetic');
+    console.log(directory);`;
+  const orphan = invoke(script + 'process.exit(0);');
+  assert.ok(existsSync(join(orphan, 'frame-1.png')));
+  const next = invoke(script);
+  assert.ok(!existsSync(orphan));
+  assert.ok(existsSync(join(next, 'frame-1.png')));
+});
+
+test('parallel screen scopes deliver only their own pinned image and survive peer cleanup', async (t) => {
+  const first = new ScreenMcpScope();
+  const second = new ScreenMcpScope();
+  t.after(() => {
+    first.close();
+    second.close();
+  });
+  const one = new Client({ name: 'one', version: '1' });
+  const two = new Client({ name: 'two', version: '1' });
+  t.after(async () => {
+    await Promise.all([one.close(), two.close()]);
+  });
+  await Promise.all([
+    one.connect(new StdioClientTransport(first.server)),
+    two.connect(new StdioClientTransport(second.server)),
+  ]);
+  const read = (client: Client) =>
+    client.callTool({ name: 'read_screen_frame', arguments: { id: 1 } });
+  const frame = (color: number) => ({ id: 1, capturedAt: 'now', png: png(16, 16, 0, color) });
+  const a = frame(50);
+  const b = frame(200);
+  const ending = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
+  const firstTurn = new ScreenTurn('a', [a], first.directory, new AbortController().signal);
+  const secondTurn = new ScreenTurn('b', [b], second.directory, new AbortController().signal);
+  const firstAnswer = first.withFrames(firstTurn, async () => {
+    await ending.promise;
+    const response = await read(one);
+    assert.deepEqual(response.content, [
+      { type: 'image', mimeType: 'image/png', data: a.png.toString('base64') },
+    ]);
+    return 'a';
+  });
+  void firstAnswer.then(() => {
+    first.close();
+    stopped.resolve();
+  }, stopped.reject);
+  const secondAnswer = second.withFrames(secondTurn, async () => {
+    ending.resolve();
+    await stopped.promise;
+    const response = await read(two);
+    assert.deepEqual(response.content, [
+      { type: 'image', mimeType: 'image/png', data: b.png.toString('base64') },
+    ]);
+    return 'b';
+  });
+  assert.deepEqual(await Promise.all([firstAnswer, secondAnswer]), ['a', 'b']);
 });

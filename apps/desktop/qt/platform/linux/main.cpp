@@ -8,15 +8,67 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTimer>
+#include <QSocketNotifier>
 #include <cstdio>
 #include <exception>
 #include <memory>
+#include <cerrno>
+#include <unistd.h>
 
 namespace {
 void emitRecord(const QJsonObject &record) {
     auto bytes = QJsonDocument(record).toJson(QJsonDocument::Compact) + '\n';
     std::fwrite(bytes.constData(), 1, bytes.size(), stdout);
     std::fflush(stdout);
+}
+QJsonObject screenFrame(bool x11Available) {
+    auto *screen = QGuiApplication::primaryScreen();
+    if (!x11Available || !screen) throw std::runtime_error("无法连接 X11 屏幕。");
+    const auto pixels = screen->grabWindow(0);
+    QByteArray png;
+    QBuffer buffer(&png);
+    buffer.open(QIODevice::WriteOnly);
+    if (pixels.isNull() || !pixels.save(&buffer, "PNG") || png.size() > 20 * 1024 * 1024)
+        throw std::runtime_error("屏幕截图失败或超过 20 MB。");
+    return {{"png", QString::fromLatin1(png.toBase64())}};
+}
+void serveX11Frames(X11Desktop &desktop, QCoreApplication &app) {
+    auto *notifier = new QSocketNotifier(fileno(stdin), QSocketNotifier::Read, &app);
+    QObject::connect(notifier, &QSocketNotifier::activated, &app, [&desktop, &app, pending = QByteArray{}]() mutable {
+        char chunk[8192];
+        const auto size = ::read(fileno(stdin), chunk, sizeof(chunk));
+        if (size < 0 && (errno == EINTR || errno == EAGAIN)) return;
+        if (size <= 0) {
+            if (size == 0 && pending.isEmpty()) { app.quit(); return; }
+            emitRecord({{"error", "读取屏幕共享命令失败或命令不完整。"}});
+            app.exit(1);
+            return;
+        }
+        pending.append(chunk, size);
+        for (;;) {
+            const auto end = pending.indexOf('\n');
+            if ((end < 0 ? pending.size() : end) > 65536) {
+                emitRecord({{"error", "屏幕共享命令过长。"}});
+                app.exit(1);
+                return;
+            }
+            if (end < 0) return;
+            const auto request = QJsonDocument::fromJson(pending.first(end)).object();
+            pending.remove(0, end + 1);
+            const auto id = request.value("id");
+            if (!id.isString()) {
+                emitRecord({{"error", "屏幕共享命令缺少有效的请求 ID。"}});
+                app.exit(1);
+                return;
+            }
+            try {
+                if (request.value("method").toString() != "frame") throw std::runtime_error("未知的屏幕共享命令。");
+                emitRecord({{"id", id}, {"result", screenFrame(desktop.available())}});
+            } catch (const std::exception &error) {
+                emitRecord({{"id", id}, {"error", QJsonObject{{"message", QString::fromUtf8(error.what())}}}});
+            }
+        }
+    });
 }
 bool waylandSession() {
     const auto session = qgetenv("XDG_SESSION_TYPE");
@@ -27,10 +79,16 @@ bool waylandSession() {
 int main(int argc, char **argv) {
     if (qEnvironmentVariableIsEmpty("DISPLAY") && qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY") && qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
         qputenv("QT_QPA_PLATFORM", "offscreen");
+    if (argc >= 2 && QByteArray(argv[1]) == "share-screen" && !waylandSession() &&
+        qEnvironmentVariableIsEmpty("DISPLAY")) {
+        emitRecord({{"error", "无法连接 X11 屏幕。请在图形桌面中启动栖忆。"}});
+        return 1;
+    }
     // D-Bus and X11 key events do not need a GUI connection. Only X11 image
     // capture loads a Qt platform plugin, so a headless service can still start.
-    const bool needsGui = argc >= 3 && QByteArray(argv[1]) == "capture" &&
-                          (QByteArray(argv[2]) == "--window" || QByteArray(argv[2]) == "--screen");
+    const bool needsGui = (argc >= 2 && QByteArray(argv[1]) == "share-screen" && !waylandSession()) ||
+                          (argc >= 3 && QByteArray(argv[1]) == "capture" &&
+                           (QByteArray(argv[2]) == "--window" || QByteArray(argv[2]) == "--screen"));
     std::unique_ptr<QCoreApplication> app;
     if (needsGui) {
         auto gui = std::make_unique<QGuiApplication>(argc, argv);
@@ -60,23 +118,15 @@ int main(int argc, char **argv) {
                 }
                 app->quit();
             } else if (args == QStringList{"capture", "--screen"} && x11) {
-                auto *screen = QGuiApplication::primaryScreen();
-                if (!x11->available() || !screen) throw std::runtime_error("无法连接 X11 屏幕。");
-                const auto pixels = screen->grabWindow(0);
-                QByteArray png;
-                QBuffer buffer(&png);
-                buffer.open(QIODevice::WriteOnly);
-                if (pixels.isNull() || !pixels.save(&buffer, "PNG") || png.size() > 20 * 1024 * 1024)
-                    throw std::runtime_error("屏幕截图失败或超过 20 MB。");
-                emitRecord({{"png", QString::fromLatin1(png.toBase64())}});
+                emitRecord(screenFrame(x11->available()));
                 app->quit();
             } else if (args == QStringList{"capture", "--portal"}) {
                 portal.capture();
             } else if (args == QStringList{"capture", "--desktop"} && waylandSession()) {
                 if (GnomeWindowCapture::status().isEmpty()) portal.capture();
                 else { emitRecord(GnomeWindowCapture::capture()); app->quit(); }
-            } else if (args == QStringList{"share-screen"} && waylandSession()) {
-                portal.shareScreen();
+            } else if (args == QStringList{"share-screen"}) {
+                if (waylandSession()) portal.shareScreen(); else serveX11Frames(*x11, *app);
             } else if (args == QStringList{"watch-shortcut"}) {
                 if (waylandSession()) portal.watchShortcut(); else x11->watchShortcut(emitRecord);
             } else if (args == QStringList{"focus"} && x11) {

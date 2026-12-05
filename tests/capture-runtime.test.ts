@@ -18,11 +18,13 @@ import { KnowledgeStore, type AnalysisStatus } from '../apps/capture/src/knowled
 import { decodeSelection, KnowledgeIndexer } from '../apps/capture/src/knowledge.js';
 import {
   LinuxPlatform,
+  capturePlatform,
   MacOSPlatform,
   type CapturePlatform,
   type ScreenshotReceipt,
 } from '../apps/capture/src/platform.js';
 import { CaptureService } from '../apps/capture/src/service.js';
+import { ScreenCaptureEnded } from '../apps/capture/src/screen-session.js';
 import { pathToFileURL } from 'node:url';
 import { AgentSession } from '../apps/ai/src/agent-session.js';
 import { type Conversation } from '../apps/ai/src/conversation.js';
@@ -629,4 +631,120 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   await platform.initialize(true);
   await until(() => shortcuts === 1);
   assert.equal((await platform.status()).platform, 'macOS');
+});
+
+test('platform selection refuses native capabilities without launching a Linux helper', async (t) => {
+  const directory = fixture(t);
+  const paths = { linuxHelper: join(directory, 'linux'), nativeHelper: join(directory, 'native') };
+  assert.ok(capturePlatform('linux', directory, paths) instanceof LinuxPlatform);
+  assert.ok(capturePlatform('darwin', directory, paths) instanceof MacOSPlatform);
+  const fallback = capturePlatform('win32', directory, paths);
+  await fallback.initialize(true);
+  const result = await fallback.status();
+  assert.equal(result.platform, 'Windows');
+  assert.equal(result.captureSupported, false);
+  assert.equal(result.shortcutRegistered, false);
+  assert.equal(fallback.openScreen, undefined);
+  await assert.rejects(fallback.capture(), /Windows.*未提供/);
+});
+
+test('macOS screen helper stops an in-flight native frame without closing shortcut RPC', async (t) => {
+  const directory = fixture(t);
+  const helper = executable(
+    directory,
+    'native-screen',
+    `
+import fs from 'node:fs';
+import readline from 'node:readline';
+const mode = process.argv.includes('--no-hotkey') ? 'screen' : 'primary';
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const r = JSON.parse(line);
+  const send = (value) => console.log(JSON.stringify({ id: r.id, ...value }));
+  if (r.method === 'screen/frame') {
+    fs.appendFileSync('trace', 'frame\\n');
+    if (fs.existsSync('blocked')) {
+      await new Promise((resolve) => setTimeout(resolve, 30000));
+      send({ result: { png: '${png.toString('base64')}' } });
+    } else if (fs.existsSync('revoked')) send({ error: { message: '权限被撤回' } });
+    else send({ result: { png: '${png.toString('base64')}' } });
+  } else if (r.method === 'permissions/status') {
+    if (mode === 'screen' && fs.existsSync('probe-failed')) {
+      send({ error: { message: '权限查询失败' } });
+      continue;
+    }
+    send({ result: { platform: 'macOS', screenCapture: !fs.existsSync('revoked') } });
+  } else if (r.method === 'initialize' && mode === 'screen' && fs.existsSync('broken')) {
+    send({ error: { message: '初始化失败' } });
+  } else send({ result: {} });
+}
+`,
+  );
+  const platform = new MacOSPlatform(directory, helper);
+  t.after(() => platform.close());
+  await platform.initialize(true);
+  writeFileSync(join(directory, 'blocked'), '');
+  const screen = platform.openScreen();
+  const pending = assert.rejects(screen.capture(new AbortController().signal), /停止/);
+  await until(() => existsSync(join(directory, 'trace')));
+  const stopping = performance.now();
+  await screen.close();
+  await pending;
+  assert.ok(performance.now() - stopping < 2000);
+  assert.equal((await platform.status()).platform, 'macOS');
+  rmSync(join(directory, 'blocked'));
+  const restarted = platform.openScreen();
+  assert.deepEqual(await restarted.capture(new AbortController().signal), png);
+  writeFileSync(join(directory, 'revoked'), '');
+  await assert.rejects(restarted.capture(new AbortController().signal), ScreenCaptureEnded);
+  writeFileSync(join(directory, 'probe-failed'), '');
+  await assert.rejects(restarted.capture(new AbortController().signal), /权限被撤回/);
+  await restarted.close();
+  writeFileSync(join(directory, 'broken'), '');
+  const broken = platform.openScreen();
+  await assert.rejects(broken.capture(new AbortController().signal), /初始化失败/);
+  await assert.rejects(broken.capture(new AbortController().signal), /初始化失败/);
+  await broken.close();
+  assert.equal((await platform.status()).platform, 'macOS');
+});
+
+test('a stop issued while platform initialization is pending cancels screen startup', async (t) => {
+  const directory = fixture(t);
+  const ready = Promise.withResolvers<void>();
+  let opens = 0;
+  const platform: CapturePlatform = {
+    onShortcut() {},
+    onStatusChanged() {},
+    onWarning() {},
+    initialize: () => ready.promise,
+    async status() {
+      assert.fail('fixture does not request status');
+    },
+    async requestPermission() {
+      assert.fail('fixture does not request permissions');
+    },
+    async capture() {
+      assert.fail('fixture does not request capture');
+    },
+    openScreen() {
+      opens++;
+      throw new Error('failed open');
+    },
+    async close() {},
+  };
+  const service = new CaptureService(directory, platform, () => {}, false);
+  try {
+    const start = service.dispatch('screen/start', { context: 'direct' });
+    const cancelled = assert.rejects(start, /已停止/);
+    await service.dispatch('screen/stop');
+    await cancelled;
+    assert.equal(opens, 0);
+    const retry = service.dispatch('screen/start', { context: 'direct' });
+    assert.equal(opens, 0);
+    ready.resolve();
+    await assert.rejects(retry, /failed open/);
+    assert.equal(opens, 1);
+  } finally {
+    ready.resolve();
+    await service.close();
+  }
 });

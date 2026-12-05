@@ -11,6 +11,7 @@ await Promise.all(
   [
     'main.js',
     'capture-service.js',
+    'screen-worker.js',
     'api-conversation-worker.js',
     'screen-frame-mcp.mjs',
     'pi-screen-mcp.mjs',

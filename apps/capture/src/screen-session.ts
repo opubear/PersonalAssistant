@@ -1,15 +1,10 @@
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { rm } from 'node:fs/promises';
+import { screenTemporaryDirectory } from './screen-temporary.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { ManagedConversation } from '../../ai/src/conversation.js';
-import {
-  frameComparisons,
-  sampleScreen,
-  screenThumbnail,
-  type ScreenSample,
-} from './screen-comparison.js';
+import { frameComparisons } from './screen-comparison.js';
+import { ScreenFrameProcessor } from './screen-processor.js';
 import {
   ScreenConversationHarness,
   ScreenTurn,
@@ -20,9 +15,12 @@ import { ScreenMcpScope } from './screen-mcp.js';
 import { messageOf } from './files.js';
 
 export interface ScreenSource {
-  capture(signal: AbortSignal): Promise<Buffer>;
+  /** An unchanged frame can be skipped by sources with native change detection. */
+  capture(signal: AbortSignal): Promise<Buffer | undefined>;
   close(): Promise<void>;
 }
+
+export class ScreenCaptureEnded extends Error {}
 
 export const screenOptions = z.object({
   intervalMs: z.number().int().min(250).max(60_000).default(1000),
@@ -37,6 +35,7 @@ export class ScreenSession {
   private frames: ScreenFrame[] = [];
   private sequence = 0;
   private sampling?: Promise<void>;
+  private processor?: ScreenFrameProcessor;
   private preparingContext?: Promise<void>;
   private turn?: Promise<{ response: string; frameIds: number[] }>;
   private stopping?: Promise<void>;
@@ -52,7 +51,11 @@ export class ScreenSession {
     private readonly emit: (event: string, data: Record<string, unknown>) => void,
   ) {
     this.harness = new ScreenConversationHarness(chat, context);
-    this.chat.onDisconnect = (error) => void this.stop(messageOf(error));
+    const disconnect = this.chat.onDisconnect;
+    this.chat.onDisconnect = (error) => {
+      disconnect?.(error);
+      void this.stop(messageOf(error));
+    };
   }
   status() {
     return { id: this.id, state: this.state, ...this.options };
@@ -70,11 +73,12 @@ export class ScreenSession {
       if (this.options.context === 'direct' && !this.chat.supportsImages)
         throw new Error('问答模型不支持图片，请选择「概述优先」或更换模型。');
       // Require one usable frame before accepting questions.
-      const first = await this.sample();
+      this.processor = new ScreenFrameProcessor();
+      await this.sampleWithRetries(true);
       this.lifetime.signal.throwIfAborted();
       this.state = 'sharing';
       this.emit('screenState', this.status());
-      this.sampling = this.observe(first).catch((error) => {
+      this.sampling = this.observe().catch((error) => {
         if (!this.lifetime.signal.aborted) void this.stop(messageOf(error));
       });
       return this.status();
@@ -83,32 +87,46 @@ export class ScreenSession {
       throw error;
     }
   }
-  private async sample(previous?: ScreenSample) {
-    const png = await this.source.capture(this.lifetime.signal);
-    this.lifetime.signal.throwIfAborted();
-    const current = sampleScreen(png);
-    if (!previous || frameComparisons[this.options.comparison](previous, current)) {
+  private async sample() {
+    const png = await this.source.capture(this.signal);
+    this.signal.throwIfAborted();
+    if (!png) return false;
+    const thumbnail = await this.processor!.process(png, this.options.comparison);
+    this.signal.throwIfAborted();
+    if (thumbnail) {
       const frame = { id: ++this.sequence, capturedAt: new Date().toISOString(), png };
       this.frames.push(frame);
       if (this.frames.length > 4) this.frames.shift();
-      this.preparingContext = this.context.observe?.(this.frames, this.lifetime.signal);
+      this.preparingContext = this.context.observe?.(this.frames, this.signal);
       this.emit('screenFrame', {
         sessionId: this.id,
         id: frame.id,
         capturedAt: frame.capturedAt,
-        thumbnail: screenThumbnail(current),
+        thumbnail,
       });
     }
-    return current;
+    return !!thumbnail;
   }
-  private async observe(previous: ScreenSample) {
-    const signal = this.lifetime.signal;
-    let wait = this.options.intervalMs;
-    while (!signal.aborted) {
-      await delay(wait, undefined, { signal });
+  private async sampleWithRetries(requireFrame = false) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        if (!(await this.sample()) && requireFrame) throw new Error('系统未返回首张画面。');
+        return;
+      } catch (error) {
+        this.signal.throwIfAborted();
+        if (error instanceof ScreenCaptureEnded || attempt >= 2) throw error;
+        await delay(Math.min(1000, 100 * 2 ** attempt), undefined, { signal: this.signal });
+      }
+    }
+  }
+  private async observe() {
+    const interval = this.options.intervalMs;
+    let wait = interval;
+    while (!this.signal.aborted) {
+      await delay(wait, undefined, { signal: this.signal });
       const started = performance.now();
-      previous = await this.sample(previous);
-      wait = Math.max(0, this.options.intervalMs - (performance.now() - started));
+      await this.sampleWithRetries();
+      wait = Math.max(Math.min(100, interval), interval - (performance.now() - started));
     }
   }
   ask(question: string, caller?: AbortSignal) {
@@ -117,13 +135,24 @@ export class ScreenSession {
     const frames = [...this.frames];
     const signal = caller ? AbortSignal.any([caller, this.signal]) : this.signal;
     signal.throwIfAborted();
+    const progress = (text: string) => this.emit('screenProgress', { sessionId: this.id, text });
+    const clear = () => {
+      this.chat.onProgress = undefined;
+      progress('');
+    };
+    this.chat.onProgress = (text) => {
+      if (!signal.aborted && this.state === 'sharing') progress(text);
+    };
+    signal.addEventListener('abort', clear, { once: true });
     this.turn = this.answer(question, frames, signal).finally(() => {
+      signal.removeEventListener('abort', clear);
       this.turn = undefined;
+      if (!signal.aborted) clear();
     });
     return this.turn;
   }
   private async answer(question: string, frames: ScreenFrame[], signal: AbortSignal) {
-    const directory = await mkdtemp(join(this.mcp?.directory ?? tmpdir(), 'qiyi-screen-turn-'));
+    const directory = screenTemporaryDirectory();
     try {
       const turn = new ScreenTurn(question, frames, directory, signal);
       const answer = await this.harness.answer(turn, this.mcp);
@@ -142,6 +171,7 @@ export class ScreenSession {
     this.frames = [];
     this.stopping = Promise.allSettled([
       this.source.close(),
+      this.processor?.close(),
       this.chat.close(),
       this.sampling,
       this.preparingContext,

@@ -7,6 +7,7 @@
 #include <functional>
 
 using PortalResult = std::function<void(const QVariantMap &, const QString &)>;
+class QProcess;
 
 class PortalRequest : public QObject {
     Q_OBJECT
@@ -47,5 +48,7 @@ private:
     void fail(const QString &message);
     QDBusConnection bus_ = QDBusConnection::sessionBus();
     QString session_;
+    QProcess *reader_ = nullptr;
+    bool failed_ = false;
     Emit emit_;
 };

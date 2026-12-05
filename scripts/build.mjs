@@ -59,6 +59,11 @@ await Promise.all([
   }),
   build({
     ...desktopRuntime,
+    entryPoints: ['apps/capture/src/screen-worker.ts'],
+    outfile: 'dist/desktop/screen-worker.js',
+  }),
+  build({
+    ...desktopRuntime,
     entryPoints: ['apps/capture/src/screen-frame-mcp.mjs'],
     outfile: 'dist/desktop/screen-frame-mcp.mjs',
   }),

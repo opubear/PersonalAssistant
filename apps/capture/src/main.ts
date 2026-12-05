@@ -1,11 +1,13 @@
 import { parseArgs } from 'node:util';
 import { mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { CaptureService } from './service.js';
-import { LinuxPlatform, MacOSPlatform } from './platform.js';
+import { capturePlatform } from './platform.js';
 import { messageOf } from './files.js';
+import { reclaimScreenTemporaryDirectories } from './screen-temporary.js';
 
 process.umask(0o077);
 const { values } = parseArgs({
@@ -26,20 +28,19 @@ if (values.help) {
 if (!values.directory) throw new Error('需要 --directory。');
 const directory = resolve(values.directory);
 mkdirSync(directory, { recursive: true, mode: 0o700 });
-const platform =
-  process.platform === 'darwin'
-    ? new MacOSPlatform(
-        directory,
-        resolve(values['native-backend'] ?? join(dirname(process.argv[1]!), 'qiyi-native-service')),
-      )
-    : new LinuxPlatform(
-        directory,
-        resolve(
-          values['platform-helper'] ??
-            process.env.QIYI_LINUX_PLATFORM_HELPER ??
-            join(dirname(fileURLToPath(import.meta.url)), '../../.local/qt/qiyi-linux-platform'),
-        ),
-      );
+reclaimScreenTemporaryDirectories();
+if (process.platform !== 'win32' && Buffer.byteLength(tmpdir()) > 75)
+  reclaimScreenTemporaryDirectories('/tmp');
+const platform = capturePlatform(process.platform, directory, {
+  nativeHelper: resolve(
+    values['native-backend'] ?? join(dirname(process.argv[1]!), 'qiyi-native-service'),
+  ),
+  linuxHelper: resolve(
+    values['platform-helper'] ??
+      process.env.QIYI_LINUX_PLATFORM_HELPER ??
+      join(dirname(fileURLToPath(import.meta.url)), '../../.local/qt/qiyi-linux-platform'),
+  ),
+});
 function emit(record: unknown) {
   process.stdout.write(JSON.stringify(record) + '\n');
 }

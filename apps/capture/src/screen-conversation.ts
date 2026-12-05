@@ -1,6 +1,6 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { screenTemporaryDirectory } from './screen-temporary.js';
 import type { ScreenMcpScope } from './screen-mcp.js';
 import type { AgentImage, ManagedConversation } from '../../ai/src/conversation.js';
 import { imagePrompt } from './knowledge.js';
@@ -76,9 +76,12 @@ export class SummaryScreenContext implements ScreenContextStrategy {
   private pending: ScreenFrame[] = [];
   private background?: Promise<void>;
   private prefetchPaused = false;
-  private inFlight = new WeakMap<ScreenFrame, Promise<void>>();
+  private inFlight = new WeakMap<ScreenFrame, { job: Promise<void>; signal: AbortSignal }>();
 
-  constructor(private readonly createReader: () => ManagedConversation) {}
+  constructor(
+    private readonly createReader: () => ManagedConversation,
+    private readonly reportFailure?: (error: unknown) => void,
+  ) {}
 
   observe(frames: readonly ScreenFrame[], signal: AbortSignal) {
     if (this.prefetchPaused) return Promise.resolve();
@@ -98,7 +101,8 @@ export class SummaryScreenContext implements ScreenContextStrategy {
     } catch (error) {
       // A question will retry and surface the reader's error. Avoid starting
       // a failing model on every subsequent screen change.
-      this.prefetchPaused = !(error instanceof DOMException && error.name === 'AbortError');
+      this.prefetchPaused = !signal.aborted;
+      if (this.prefetchPaused) this.reportFailure?.(error);
     } finally {
       this.pending = [];
     }
@@ -109,25 +113,30 @@ export class SummaryScreenContext implements ScreenContextStrategy {
     if (frame.summary) return;
     const existing = this.inFlight.get(frame);
     if (existing) {
-      // Detach a cancelled question without stopping another caller's reader.
+      // A cancelled waiter leaves the reader alone. If the reader's own
+      // caller cancels, a live waiter can start a replacement after cleanup.
       const cancelled = Promise.withResolvers<never>();
       const cancel = () => cancelled.reject(signal.reason);
       signal.addEventListener('abort', cancel, { once: true });
       try {
-        await Promise.race([existing, cancelled.promise]);
+        await Promise.race([existing.job, cancelled.promise]);
+        return;
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!existing.signal.aborted) throw error;
       } finally {
         signal.removeEventListener('abort', cancel);
       }
-      return;
+      return this.summarize(frame, signal);
     }
     const job = this.read(frame, signal).finally(() => this.inFlight.delete(frame));
-    this.inFlight.set(frame, job);
+    this.inFlight.set(frame, { job, signal });
     return job;
   }
 
   private async read(frame: ScreenFrame, signal: AbortSignal) {
     signal.throwIfAborted();
-    const directory = await mkdtemp(join(tmpdir(), 'qiyi-screen-reader-'));
+    const directory = screenTemporaryDirectory();
     try {
       const image = await writeFrame(frame, directory, signal);
       signal.throwIfAborted();
@@ -154,7 +163,22 @@ export class SummaryScreenContext implements ScreenContextStrategy {
   }
 
   async prepare(turn: ScreenTurn, chat: ManagedConversation) {
-    for (const frame of turn.frames) await this.summarize(frame, turn.signal);
+    const failed = new AbortController();
+    const signal = AbortSignal.any([turn.signal, failed.signal]);
+    const remaining = [...turn.frames];
+    const read = async () => {
+      while (remaining.length) {
+        try {
+          await this.summarize(remaining.pop()!, signal);
+        } catch (error) {
+          failed.abort(error);
+          throw error;
+        }
+      }
+    };
+    const results = await Promise.allSettled([read(), read()]);
+    turn.signal.throwIfAborted();
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
     this.prefetchPaused = false;
     const text = '按采集时间排列的画面概述：\n' + JSON.stringify(turn.frames.map(describe));
     const hint = chat.supportsImages

@@ -104,9 +104,11 @@ const QDBusArgument &operator>>(const QDBusArgument &arg, TestStream &stream) {
 class ScreenCastAdaptor : public QDBusAbstractAdaptor {
     Q_OBJECT
     Q_CLASSINFO("D-Bus Interface", "org.freedesktop.portal.ScreenCast")
+    Q_PROPERTY(uint version READ version)
     FakePortal &portal_;
   public:
     explicit ScreenCastAdaptor(FakePortal &portal) : QDBusAbstractAdaptor(&portal), portal_(portal) {}
+    uint version() const { return 5; }
   public slots:
     QDBusObjectPath CreateSession(const QVariantMap &options, const QDBusMessage &msg) {
         return portal_.reply(msg, options, portal_.identities.contains(msg.service()) ? 0u : 2u,
@@ -249,6 +251,7 @@ for line in sys.stdin:
         QDBusConnection::sessionBus().send(closed);
         QTRY_COMPARE_WITH_TIMEOUT(process.state(), QProcess::NotRunning, 5000);
         QVERIFY(readResult(process).value("error").toString().contains("已结束"));
+        QCOMPARE(process.exitCode(), 1);
     }
     void statusDoesNotRequestPermissionOrTakeAScreenshot_data() {
         QTest::addColumn<uint>("version");
@@ -435,6 +438,26 @@ for line in sys.stdin:
         QVERIFY(process.readAllStandardOutput().contains("error"));
         QVERIFY(QDBusConnection::sessionBus().registerService("org.freedesktop.portal.Desktop"));
     }
+    void malformedX11FrameRequestsReceiveErrors() {
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("DISPLAY", ":65534");
+        environment.insert("XDG_SESSION_TYPE", "x11");
+        environment.insert("QT_QPA_PLATFORM", "offscreen");
+        QProcess stream;
+        stream.setProcessEnvironment(environment);
+        stream.start(helper(), {"share-screen"});
+        QVERIFY(stream.waitForStarted());
+        stream.write("{\"id\":\"split\",");
+        stream.write("\"method\":\"unknown\"}\n");
+        QTRY_VERIFY(stream.canReadLine());
+        const auto reply = QJsonDocument::fromJson(stream.readLine()).object();
+        QCOMPARE(reply.value("id").toString(), "split");
+        QVERIFY(reply.value("error").toObject().contains("message"));
+        stream.write(QByteArray(65537, 'x'));
+        QTRY_COMPARE(stream.state(), QProcess::NotRunning);
+        QCOMPARE(stream.exitCode(), 1);
+        QVERIFY(readResult(stream).value("error").toString().contains("过长"));
+    }
     void x11PinsTheWindowAndRejectsAClosedTarget() {
         auto xvfb = qEnvironmentVariable("QIYI_XVFB_EXECUTABLE", QStandardPaths::findExecutable("Xvfb"));
         if (xvfb.isEmpty()) QSKIP("Install Xvfb to exercise X11 capture");
@@ -471,8 +494,38 @@ for line in sys.stdin:
         QCOMPARE(desktop.size(), QSize(800, 600));
         QCOMPARE(desktop.pixelColor(60, 40), QColor(Qt::red));
         QCOMPARE(desktop.pixelColor(260, 40), QColor(Qt::blue));
+        QProcess stream;
+        stream.setProcessEnvironment(environment);
+        stream.start(helper(), {"share-screen"});
+        QVERIFY(stream.waitForStarted(5000));
+        const auto streamPid = stream.processId();
+        for (int i = 1; i <= 3; ++i) {
+            if (i == 3) {
+                XSetWindowBackground(display, first, 0x00ff00);
+                XClearWindow(display, first);
+                XSync(display, False);
+            }
+            const QByteArray id = QByteArray::number(i);
+            stream.write("{\"jsonrpc\":\"2.0\",\"id\":\"" + id + "\",\"method\":\"frame\"}\n");
+            QTRY_VERIFY_WITH_TIMEOUT(stream.canReadLine(), 5000);
+            const auto response = QJsonDocument::fromJson(stream.readLine()).object();
+            QCOMPARE(response.value("id").toString(), QString::fromLatin1(id));
+            const auto image = QImage::fromData(QByteArray::fromBase64(
+                response.value("result").toObject().value("png").toString().toLatin1()));
+            QCOMPARE(image.size(), QSize(800, 600));
+            QCOMPARE(image.pixelColor(60, 40), i == 3 ? QColor(Qt::green) : QColor(Qt::red));
+            QCOMPARE(stream.processId(), streamPid);
+        }
+        stream.closeWriteChannel();
+        QVERIFY(stream.waitForFinished(5000));
+        QCOMPARE(stream.exitCode(), 0);
+        XSetWindowBackground(display, first, 0xff0000);
+        XClearWindow(display, first);
+        XSync(display, False);
+        QElapsedTimer focusTime; focusTime.start();
         QProcess focus; focus.setProcessEnvironment(environment); focus.start(helper(), {"focus"});
         QVERIFY(focus.waitForFinished(5000));
+        qInfo() << "X11 single focus helper elapsed ms:" << focusTime.elapsed();
         QCOMPARE(readResult(focus)["window"].toString(), QString::number(first));
         const auto child = XCreateSimpleWindow(display, first, 5, 5, 20, 20, 0, 0, 0xff0000);
         XMapWindow(display, child);
