@@ -573,6 +573,7 @@ export class CaptureService {
     const assistant = new KnowledgeAssistant(
       this.store,
       session,
+      () => this.makeSession(config, group, false),
       () => this.personalContext,
       (event, data) => {
         if (group === this.generation) this.emit(event, data);
@@ -667,34 +668,44 @@ export class CaptureService {
         finishedAt: undefined as string | undefined,
       };
       this.emit('screenshotResult', { ...result });
-      const pending = this.summarize(item.id);
-      result.status = 'running';
-      this.emit('screenshotResult', { ...result });
-      void pending
-        .then(
-          () => {
-            result.response = this.store.summary(item.id);
-            result.status = 'completed';
-          },
-          (error) => {
-            result.status = 'failed';
-            result.error = messageOf(error);
-          },
-        )
-        .finally(() => {
-          result.finishedAt = new Date().toISOString();
+      const finish = async () => {
+        try {
+          const pending = this.summarize(item.id);
+          result.status = 'running';
           try {
-            atomicWrite(path.replace(/\.png$/i, '.agent.json'), JSON.stringify(result, null, 2));
+            this.emit('screenshotResult', { ...result });
           } catch (error) {
-            this.warning(error);
+            this.reportArchiveFailure(error);
           }
-          this.emit('screenshotResult', { ...result });
-        });
+          await pending;
+          result.response = this.store.summary(item.id);
+          result.status = 'completed';
+        } catch (error) {
+          result.status = 'failed';
+          result.error = messageOf(error);
+          this.reportArchiveFailure(error);
+        }
+        result.finishedAt = new Date().toISOString();
+        try {
+          atomicWrite(path.replace(/\.png$/i, '.agent.json'), JSON.stringify(result, null, 2));
+        } catch (error) {
+          this.reportArchiveFailure(error);
+        }
+        this.emit('screenshotResult', { ...result });
+      };
+      void finish().catch((error) => this.reportArchiveFailure(error));
     } catch (error) {
       this.readerFailed(item.id, error);
       this.warning(error);
     }
     return { receipt, item };
+  }
+  private reportArchiveFailure(error: unknown) {
+    try {
+      this.warning(error);
+    } catch (notificationError) {
+      console.error(`截图归档：${messageOf(error)}（通知失败：${messageOf(notificationError)}）`);
+    }
   }
   close(): Promise<void> {
     if (this.closed) return this.closed;

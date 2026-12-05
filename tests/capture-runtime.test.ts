@@ -339,13 +339,41 @@ test('shared service archives native hotkey receipts without taking a second scr
       closed = true;
     },
   };
-  const service = new CaptureService(directory, platform, () => {}, false);
+  let failSummary = true;
+  let failNotification = true;
+  const warnings: unknown[] = [];
+  const service = new CaptureService(
+    directory,
+    platform,
+    (event, data) => {
+      if (event === 'warning') warnings.push(data.message);
+      if (
+        event === 'analysisChanged' &&
+        (data.analysis as AnalysisStatus).stage === 'completed' &&
+        failSummary
+      ) {
+        failSummary = false;
+        rmSync(join(directory, 'library', 'summaries', `${data.id}.md`));
+      }
+      if (event === 'screenshotResult' && data.status === 'failed' && failNotification) {
+        failNotification = false;
+        throw new Error('fixture notification failure');
+      }
+    },
+    false,
+  );
   t.after(async () => {
     await service.close();
     process.env.PATH = previousPath;
   });
   await service.dispatch('initialize');
   await service.dispatch('capture');
+  await until(() =>
+    warnings.some((warning) => String(warning).includes('fixture notification failure')),
+  );
+  assert.match(String(warnings[0]), /ENOENT/);
+  const firstResult = receiptPaths[0]!.replace(/\.png$/i, '.agent.json');
+  assert.equal(JSON.parse(readFileSync(firstResult, 'utf8')).status, 'failed');
   platform.onShortcut(receipt());
   const items = (await service.dispatch('library/list')) as { source: string }[];
   assert.equal(items.length, 2);
@@ -356,7 +384,7 @@ test('shared service archives native hotkey receipts without taking a second scr
   // Index availability precedes the screenshot receipt's final promise handler.
   // Wait for that public completion artifact before the fixture removes its files.
   await until(() =>
-    receiptPaths.every((path) => {
+    receiptPaths.slice(1).every((path) => {
       const result = path.replace(/\.png$/i, '.agent.json');
       return existsSync(result) && JSON.parse(readFileSync(result, 'utf8')).status === 'completed';
     }),

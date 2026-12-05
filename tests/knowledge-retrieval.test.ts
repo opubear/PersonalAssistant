@@ -61,11 +61,14 @@ test('summary-only retrieval reads one index across pages and uses the summary f
   }
 
   const session = new AgentSession(defaultReaderConfiguration(), store.directory);
+  const planner = new AgentSession(defaultReaderConfiguration(), store.directory);
+  t.mock.method(planner, 'start', async () => {});
   const seen = new Set<string>();
   let pages = 0;
   const freshSummary = '阅读规划后更新的文件概述';
-  const respond = t.mock.method(session, 'respond', async (prompt: AgentPrompt) => {
-    if (prompt.reportsProgress === false) {
+  const plan = t.mock.method(planner, 'respond', async (prompt: AgentPrompt) => {
+    assert.equal(prompt.reportsProgress, false);
+    {
       pages++;
       const catalog = JSON.parse(prompt.text.split('\n概述目录：\n')[1]!) as KnowledgeSource[];
       for (const { id, summary } of catalog) {
@@ -75,6 +78,9 @@ test('summary-only retrieval reads one index across pages and uses the summary f
       if (pages === 3) fs.writeFileSync(join(summaries, chosen.summaryFile!), freshSummary);
       return JSON.stringify({ ids: [chosen.id], readOriginalIds: [] });
     }
+  });
+  const respond = t.mock.method(session, 'respond', async (prompt: AgentPrompt) => {
+    assert.equal(prompt.responseFormat, undefined);
     assert.ok(prompt.text.includes(freshSummary));
     assert.ok(!prompt.text.includes(body(chosen.id)));
     assert.deepEqual(prompt.images, []);
@@ -84,6 +90,7 @@ test('summary-only retrieval reads one index across pages and uses the summary f
   const assistant = new KnowledgeAssistant(
     store,
     session,
+    () => planner,
     () => '',
     (event, data) => {
       if (event === 'warning') warnings.push(data.message);
@@ -106,7 +113,8 @@ test('summary-only retrieval reads one index across pages and uses the summary f
     assert.equal(indexReads, 1);
     assert.equal(pages, 3);
     assert.deepEqual(seen, new Set(candidates.map(({ id }) => id)));
-    assert.equal(respond.mock.callCount(), 4);
+    assert.equal(plan.mock.callCount(), 3);
+    assert.equal(respond.mock.callCount(), 1);
     assert.deepEqual(answer.sources, [{ id: chosen.id, kind: 'text', summary: freshSummary }]);
     assert.equal(warnings.length, 1);
     assert.match(String(warnings[0]), /还有 1 条资料未生成概述/);
@@ -132,17 +140,20 @@ test('retrieval supplies the selected original image with its indexed MIME type'
   fs.writeFileSync(original, Buffer.from([0xff, 0xd8, 0xff]));
 
   const session = new AgentSession(defaultReaderConfiguration(), store.directory);
+  const planner = new AgentSession(defaultReaderConfiguration(), store.directory);
+  t.mock.method(planner, 'start', async () => {});
+  t.mock.method(planner, 'respond', async (prompt: AgentPrompt) => {
+    assert.equal(prompt.images, undefined);
+    return JSON.stringify({ ids: [candidate.id], readOriginalIds: [candidate.id] });
+  });
   t.mock.method(session, 'respond', async (prompt: AgentPrompt) => {
-    if (prompt.reportsProgress === false) {
-      assert.equal(prompt.images, undefined);
-      return JSON.stringify({ ids: [candidate.id], readOriginalIds: [candidate.id] });
-    }
     assert.deepEqual(prompt.images, [{ path: fs.realpathSync(original), mimeType: 'image/jpeg' }]);
     return '核对了图片原件';
   });
   const assistant = new KnowledgeAssistant(
     store,
     session,
+    () => planner,
     () => '',
     () => {},
   );
@@ -158,10 +169,13 @@ test('retrieval rejects invalid summary files before passing any content to the 
   const path = join(summaries, candidate.summaryFile!);
   writeIndex([candidate]);
   const session = new AgentSession(defaultReaderConfiguration(), store.directory);
+  const planner = new AgentSession(defaultReaderConfiguration(), store.directory);
+  t.mock.method(planner, 'start', async () => {});
   const respond = t.mock.method(session, 'respond');
   const assistant = new KnowledgeAssistant(
     store,
     session,
+    () => planner,
     () => '',
     () => {},
   );
@@ -182,4 +196,52 @@ test('retrieval rejects invalid summary files before passing any content to the 
   writeIndex([{ ...candidate, summaryFile: '../outside.md' }]);
   await assert.rejects(assistant.ask('读取概述'), /概述路径无效/);
   assert.equal(respond.mock.callCount(), 0);
+});
+
+test('analysis updates reuse the index cache, reload external changes and survive a failed save', (t) => {
+  const { store, indexPath, writeIndex } = library(t);
+  const first = item(1);
+  writeIndex([first]);
+  let reads = 0;
+  const originalReadFile = fs.readFileSync;
+  const originalRename = fs.renameSync;
+  let fail = false;
+  const readFile = t.mock.method(
+    fs,
+    'readFileSync',
+    (...[path, options]: Parameters<typeof originalReadFile>) => {
+      if (path === indexPath) reads++;
+      return originalReadFile(path, options);
+    },
+  );
+  const rename = t.mock.method(
+    fs,
+    'renameSync',
+    (...[from, to]: Parameters<typeof originalRename>) => {
+      if (to === indexPath && fail) throw new Error('fixture commit failure');
+      originalRename(from, to);
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    for (let i = 0; i < 20; i++) store.setAnalysis(first.id, 'queued');
+    assert.equal(reads, 1);
+    fail = true;
+    assert.throws(() => store.setAnalysis(first.id, 'saving'), /commit failure/);
+    assert.equal(store.item(first.id).analysis?.stage, 'queued');
+    assert.equal(new KnowledgeStore(store.directory).item(first.id).analysis?.stage, 'queued');
+    assert.equal(reads, 2);
+    const returned = store.item(first.id);
+    returned.analysis!.stage = 'failed';
+    assert.equal(store.item(first.id).analysis?.stage, 'queued');
+    fail = false;
+    writeIndex([item(2)]);
+    assert.throws(() => store.item(first.id), /不存在/);
+    assert.equal(store.list()[0]?.id, item(2).id);
+    assert.equal(reads, 3);
+  } finally {
+    readFile.mock.restore();
+    rename.mock.restore();
+    syncBuiltinESMExports();
+  }
 });

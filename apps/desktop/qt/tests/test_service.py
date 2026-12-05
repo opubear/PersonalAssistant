@@ -129,6 +129,25 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue((Path(self.directory.name) / "library/conversations" / (answer["id"] + ".json")).exists())
         self.service.request("agent/stop")
 
+    def test_reading_plan_uses_a_separate_cli_thread_for_each_question(self):
+        trace = Path(self.directory.name) / "question-trace.jsonl"
+        self.configure_reader()
+        self.service.request("agent/start", {"configuration": self.configuration("--trace", str(trace))})
+        item = self.service.request("library/addText", {"text": "合成原文 SOURCE_MARKER"})
+        self.service.request("library/summarize", {"id": item["id"]})
+        for question in ("读取测试资料", "再核对一次"):
+            answer = self.service.request("chat/ask", {"text": question})
+            self.assertEqual(answer["sources"][0]["id"], item["id"])
+            self.assertIn("SOURCE_MARKER", answer["response"])
+        records = [json.loads(line) for line in trace.read_text().splitlines()]
+        prompts = [record for record in records if record["event"] == "prompt"]
+        plans = [record for record in prompts if "概述目录：" in record["message"]]
+        answers = [record for record in prompts if "本轮资料（JSON" in record["message"]]
+        self.assertEqual(len(plans), 2)
+        self.assertEqual(len(answers), 2)
+        self.assertEqual(len({record["pid"] for record in answers}), 1)
+        self.assertEqual(len({record["pid"] for record in plans + answers}), 3)
+
     def test_each_image_uses_one_disposable_agent_without_starting_a_conversation(self):
         trace = Path(self.directory.name) / "reader-trace.jsonl"
         state = self.configure_reader("--trace", str(trace))

@@ -1267,7 +1267,7 @@ test('voice starts the saved Agent on demand and resolves selected, recent and l
     assert.deepEqual(received.at(-1)?.images, []);
     assert.match(received.at(-1)!.text, /已保存的网页/);
     assert.equal(captures, 1);
-    assert.equal(starts, 1);
+    assert.equal(starts, 6);
   } finally {
     starting.resolve();
     await service.close();
@@ -1454,6 +1454,7 @@ test('API conversation keeps dialogue but stops replaying removed personal conte
     const assistant = new KnowledgeAssistant(
       new KnowledgeStore(root),
       session,
+      () => assert.fail('no planner is needed for an empty library'),
       () => context,
       () => {},
     );

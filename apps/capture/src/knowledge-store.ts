@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { atomicWrite } from './files.js';
@@ -44,6 +44,7 @@ const indexSchema = z.object({
   version: z.literal(1),
   entries: z.record(z.string().uuid(), itemSchema),
 });
+type KnowledgeIndex = z.infer<typeof indexSchema>;
 export type KnowledgeItem = z.infer<typeof itemSchema>;
 export type KnowledgeSource = Pick<KnowledgeItem, 'id' | 'summary' | 'kind'>;
 export type KnowledgeSummaryReader = Pick<
@@ -67,23 +68,39 @@ export const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 /** Synchronous commits keep index updates serialized on Node's event loop and
  * preserve the existing Swift version-1 files without a data migration. */
 export class KnowledgeStore {
+  private cached?: { revision: string; index: KnowledgeIndex };
   constructor(readonly directory: string) {}
-  private index() {
-    const file = join(this.directory, 'index.json');
-    if (!existsSync(file))
-      return { version: 1 as const, entries: {} as Record<string, KnowledgeItem> };
+  private get indexPath() {
+    return join(this.directory, 'index.json');
+  }
+  private revision() {
+    const stat = statSync(this.indexPath, { bigint: true, throwIfNoEntry: false });
+    return stat ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':') : '';
+  }
+  private index(): KnowledgeIndex {
     try {
-      const index = indexSchema.parse(JSON.parse(readFileSync(file, 'utf8')));
+      const revision = this.revision();
+      if (this.cached?.revision === revision) return this.cached.index;
+      const index = revision
+        ? indexSchema.parse(JSON.parse(readFileSync(this.indexPath, 'utf8')))
+        : { version: 1 as const, entries: {} };
       if (Object.entries(index.entries).some(([id, item]) => id !== item.id)) throw new Error();
+      this.cached = { revision, index };
       return index;
     } catch {
+      this.cached = undefined;
       throw new Error('资料索引格式无效，原文件未被覆盖。');
     }
   }
+  private save(entries: KnowledgeIndex['entries']) {
+    const index = { version: 1 as const, entries };
+    atomicWrite(this.indexPath, JSON.stringify(index, null, 2));
+    this.cached = { revision: this.revision(), index };
+  }
   list(): KnowledgeItem[] {
-    return Object.values(this.index().entries).sort(
-      (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id.localeCompare(b.id),
-    );
+    return Object.values(this.index().entries)
+      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id.localeCompare(b.id))
+      .map((item) => structuredClone(item));
   }
   latestScreenshot(items = this.list()) {
     // Native captures carry a source locator; manually imported images do not.
@@ -110,7 +127,7 @@ export class KnowledgeStore {
     if (!z.string().uuid().safeParse(id).success) throw new Error(`资料 ID 无效：${id}`);
     const item = this.index().entries[id];
     if (!item) throw new Error(`资料不存在：${id}`);
-    return item;
+    return structuredClone(item);
   }
   addText(text: string) {
     if (!text.trim()) throw new Error('请输入要保存的文本。');
@@ -190,39 +207,45 @@ export class KnowledgeStore {
       analysis: { stage: 'completed', updatedAt: new Date().toISOString() },
     };
     delete updated.error;
-    index.entries[id] = updated;
-    atomicWrite(join(this.directory, 'index.json'), JSON.stringify(index, null, 2));
-    return updated;
+    this.save({ ...index.entries, [id]: updated });
+    return structuredClone(updated);
   }
   markFailed(id: string, error: string) {
     const index = this.index();
     const item = this.item(id);
-    index.entries[id] = {
-      ...item,
-      state: item.summary ? item.state : 'failed',
-      error,
-      analysis: { stage: 'failed', updatedAt: new Date().toISOString(), message: error },
-    };
-    atomicWrite(join(this.directory, 'index.json'), JSON.stringify(index, null, 2));
+    this.save({
+      ...index.entries,
+      [id]: {
+        ...item,
+        state: item.summary ? item.state : 'failed',
+        error,
+        analysis: { stage: 'failed', updatedAt: new Date().toISOString(), message: error },
+      },
+    });
   }
   setAnalysis(id: string, stage: AnalysisStatus['stage'], message?: string) {
     const index = this.index();
     const item = this.item(id);
-    index.entries[id] = {
-      ...item,
-      analysis: { stage, updatedAt: new Date().toISOString(), ...(message ? { message } : {}) },
-    };
-    atomicWrite(join(this.directory, 'index.json'), JSON.stringify(index, null, 2));
+    this.save({
+      ...index.entries,
+      [id]: {
+        ...item,
+        analysis: { stage, updatedAt: new Date().toISOString(), ...(message ? { message } : {}) },
+      },
+    });
   }
   interruptAnalyses(message: string) {
-    const index = this.index();
+    const entries = { ...this.index().entries };
     let changed = false;
-    for (const item of Object.values(index.entries)) {
+    for (const item of Object.values(entries)) {
       if (!analysisIsActive(item.analysis)) continue;
-      item.analysis = { stage: 'interrupted', updatedAt: new Date().toISOString(), message };
+      entries[item.id] = {
+        ...item,
+        analysis: { stage: 'interrupted', updatedAt: new Date().toISOString(), message },
+      };
       changed = true;
     }
-    if (changed) atomicWrite(join(this.directory, 'index.json'), JSON.stringify(index, null, 2));
+    if (changed) this.save(entries);
   }
   saveAnswer(answer: KnowledgeAnswer) {
     atomicWrite(
@@ -251,8 +274,7 @@ export class KnowledgeStore {
       ...(sourceLocator ? { sourceLocator } : {}),
     };
     atomicWrite(join(this.directory, 'content', item.contentFile), data);
-    index.entries[id] = item;
-    atomicWrite(join(this.directory, 'index.json'), JSON.stringify(index, null, 2));
-    return item;
+    this.save({ ...index.entries, [id]: item });
+    return structuredClone(item);
   }
 }
