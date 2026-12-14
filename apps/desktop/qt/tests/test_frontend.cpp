@@ -873,7 +873,7 @@ print('{"event":"third"}', flush=True)
         auto *problem = window.findChild<QLabel *>("readerProblem");
         QTRY_VERIFY_WITH_TIMEOUT(window.findChild<QPushButton *>("saveTextButton")->isEnabled(), 5000);
         QCOMPARE(model->text(), "gpt-6-luna");
-        QCOMPARE(window.findChild<QComboBox *>("readerReasoningEffort")->currentData().toString(), "medium");
+        QCOMPARE(window.findChild<QComboBox *>("readerReasoningEffort")->currentData().toString(), "low");
         QVERIFY(!settings->isVisible());
         QVERIFY(!QFileInfo::exists(directory.filePath("reader-settings.json")));
         client->request("library/addImage", {{"path", path}});

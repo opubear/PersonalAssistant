@@ -638,7 +638,6 @@ QWidget *MainWindow::makeSettings() {
     readerEffort_->setObjectName("readerReasoningEffort");
     for (const auto &effort : {"low", "medium", "high", "xhigh", "max", "ultra"})
         readerEffort_->addItem(QString(effort) == "medium" ? "中等（medium）" : effort, effort);
-    readerEffort_->setCurrentIndex(readerEffort_->findData("medium"));
     readerEffort_->setToolTip("仅用于临时读图 Codex；可用等级取决于模型，不影响持久 Agent。");
     connect(readerProvider_, &QComboBox::currentTextChanged, this, [this](const QString &name) {
         const bool api = DesktopViewModel::usesApi(name);
@@ -651,7 +650,7 @@ QWidget *MainWindow::makeSettings() {
         if (name == "codex") {
             const auto defaults = viewModel_.state().readerDefaults;
             readerModel_->setText(defaults.value("model").toString());
-            const int effort = readerEffort_->findData(defaults.value("reasoningEffort").toString("medium"));
+            const int effort = readerEffort_->findData(defaults.value("reasoningEffort").toString("low"));
             if (effort >= 0) readerEffort_->setCurrentIndex(effort);
         }
         readerEffort_->setEnabled(name == "codex");
@@ -956,7 +955,7 @@ void MainWindow::renderReaderSettings() {
     readerModel_->setText(config.value("model").toString(readerDefaultModel));
     readerModel_->setEnabled(readerProvider_->currentText() == "codex" || api);
     const auto effort = config.value("reasoningEffort").toString(
-        viewModel_.state().readerDefaults.value("reasoningEffort").toString("medium"));
+        viewModel_.state().readerDefaults.value("reasoningEffort").toString("low"));
     if (readerEffort_->findData(effort) < 0)
         readerEffort_->addItem(effort, effort);
     readerEffort_->setCurrentIndex(readerEffort_->findData(effort));

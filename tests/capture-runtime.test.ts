@@ -396,7 +396,7 @@ test('shared service archives native hotkey receipts without taking a second scr
     .split('\n')
     .map((line) => JSON.parse(line));
   assert.equal(requests.filter((record) => record.method === 'turn/start').length, 2);
-  assert.equal(requests.find((record) => record.method === 'turn/start').params.effort, 'medium');
+  assert.equal(requests.find((record) => record.method === 'turn/start').params.effort, 'low');
   assert.equal(
     requests.find((record) => record.method === 'thread/start').params.model,
     'gpt-6-luna',

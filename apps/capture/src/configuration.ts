@@ -18,7 +18,7 @@ export const defaultReaderConfiguration = (): AgentConfiguration => ({
   arguments: ['app-server'],
   basePrompt: '',
   model: 'gpt-6-luna',
-  reasoningEffort: 'medium',
+  reasoningEffort: 'low',
 });
 export function readerConfiguration(config = defaultReaderConfiguration()): AgentConfiguration {
   return config.provider === 'codex'

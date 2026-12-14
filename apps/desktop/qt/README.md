@@ -53,7 +53,7 @@ stdout 只用于 JSONL，stderr 用于诊断。每行一个 UTF-8 JSON 对象，
 | `interaction/respond` | `id`, `kind`, 可选 `value` | 转交用户的明确回应 |
 | `shutdown` | 无 | 停止会话并退出；关闭 stdin 同样触发退出 |
 
-`configuration` 包含 `provider`、`executable`、`arguments` 字符串数组、`basePrompt` 与可选的 `model`、`reasoningEffort`（Codex）。持久问答保存在 `agent-settings.json`；读图单独保存在 `reader-settings.json`，其 `basePrompt` 固定为空，实际使用内置整理提示词。读图未保存独立设置时默认使用 `codex app-server`、`gpt-6-luna`、`medium`；截图和导入直接自动排队。初始化返回独立的 `reader` 状态与配置。`openai` 和 `deepseek` 无需提供 `executable` 或 `arguments`，从环境读取 API 凭据。`library/content` 在有独立概述文件时返回 `summaryPath`。
+`configuration` 包含 `provider`、`executable`、`arguments` 字符串数组、`basePrompt` 与可选的 `model`、`reasoningEffort`（Codex）。持久问答保存在 `agent-settings.json`；读图单独保存在 `reader-settings.json`，其 `basePrompt` 固定为空，实际使用内置整理提示词。读图未保存独立设置时默认使用 `codex app-server`、`gpt-6-luna`、`low`；截图和导入直接自动排队。初始化返回独立的 `reader` 状态与配置。`openai` 和 `deepseek` 无需提供 `executable` 或 `arguments`，从环境读取 API 凭据。`library/content` 在有独立概述文件时返回 `summaryPath`。
 `library/list` 与 `library/content` 返回的资料包含独立的 `analysis` 状态：`stage`、阶段开始时间 `updatedAt`、可选原因 `message` 和排队位置 `queuePosition`（1 表示下一份处理的资料）。`stage` 为 `unconfigured`、`idle`、`queued`、`starting`、`analyzing`、`waiting_input`、`saving`、`completed`、`failed` 或 `interrupted`；原有 `state` 继续表示概述是否可用于检索，重新分析失败或中断不会使旧概述失效。
 
 事件包括 `agentState`、`readerStatus`、`readerError`、`analysisChanged`、`status`、`progress`、`warning`、`libraryChanged`、`captured`、`screenshotResult`、`interaction` 和 `interactionCancelled`。`readerError` 携带失败资料 `id` 和 `message`，客户端展示原因并展开读图设置，保留用户正在编辑的配置。`analysisChanged` 携带资料 `id` 与最新 `analysis`，客户端只更新对应资料的状态；阶段耗时由客户端根据 `updatedAt` 计算。截图只通过临时 Agent 写入概述文件并通知刷新，不自动进入持久会话。

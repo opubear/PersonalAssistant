@@ -242,7 +242,7 @@ class ServiceTests(unittest.TestCase):
         state = self.service.request("initialize")
         self.assertTrue(state["reader"]["configured"])
         self.assertEqual(state["reader"]["configuration"]["model"], "gpt-6-luna")
-        self.assertEqual(state["reader"]["configuration"]["reasoningEffort"], "medium")
+        self.assertEqual(state["reader"]["configuration"]["reasoningEffort"], "low")
         self.assertEqual(state["protocolVersion"], 1)
         self.assertEqual(state["agentProviders"], ["codex", "openai", "deepseek", "pi", "dsh"])
         self.assertEqual(state["readerDefaults"], state["reader"]["configuration"])
@@ -257,7 +257,7 @@ class ServiceTests(unittest.TestCase):
         requests = [json.loads(line) for line in trace.read_text().splitlines()]
         self.assertEqual(next(record for record in requests if record.get("method") == "thread/start")["params"]["model"], "gpt-6-luna")
         turn = next(record for record in requests if record.get("method") == "turn/start")["params"]
-        self.assertEqual(turn["effort"], "medium")
+        self.assertEqual(turn["effort"], "low")
         self.assertEqual(turn["input"][1]["type"], "localImage")
 
     def test_missing_codex_prompts_for_settings_and_saving_a_replacement_automatically_retries(self):
