@@ -1,5 +1,5 @@
 import { ModelError, type ApiProvider } from './chat-completions.js';
-import type { AgentPrompt, StdioMcpServer } from './conversation.js';
+import type { AgentImageInput, AgentPrompt, StdioMcpServer } from './conversation.js';
 
 export interface ApiWorkerConfig {
   provider: ApiProvider;
@@ -9,7 +9,12 @@ export interface ApiWorkerConfig {
 
 export type ApiWorkerCommand =
   | { type: 'start'; id: number; mcp?: StdioMcpServer }
-  | { type: 'respond'; id: number; prompt: Omit<AgentPrompt, 'signal'> }
+  | {
+      type: 'respond';
+      id: number;
+      prompt: Omit<AgentPrompt, 'signal' | 'onImageInput'>;
+      reportImages: boolean;
+    }
   | { type: 'cancel'; id: number }
   | { type: 'close' };
 
@@ -31,6 +36,7 @@ export function restoreWorkerError({ name, code, message }: WorkerError) {
 }
 
 export type ApiWorkerMessage =
+  | { type: 'imageInput'; id: number; input: AgentImageInput }
   | { type: 'progress'; id: number; text: string }
   | { type: 'result'; id: number; text?: string }
   | { type: 'error'; id: number; error: WorkerError };

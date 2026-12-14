@@ -185,7 +185,10 @@ export class LinuxPlatform implements CapturePlatform {
         try {
           const frame = await stream.rpc('frame', {}, 125_000);
           signal.throwIfAborted();
-          return frame.unchanged === true ? undefined : screenBytes(frame);
+          return {
+            png: frame.unchanged === true ? undefined : screenBytes(frame),
+            comparisonMs: typeof frame.comparisonMs === 'number' ? frame.comparisonMs : undefined,
+          };
         } catch (error) {
           throw failure ?? error;
         }
@@ -393,7 +396,7 @@ export class MacOSPlatform implements CapturePlatform {
           signal.throwIfAborted();
           const result = await stream.rpc('screen/frame', {}, 30_000);
           signal.throwIfAborted();
-          return screenBytes(result);
+          return { png: screenBytes(result) };
         } catch (error) {
           signal.throwIfAborted();
           if (failure) throw failure;

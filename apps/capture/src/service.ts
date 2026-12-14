@@ -19,6 +19,8 @@ import { createConversation } from '../../ai/src/provider.js';
 import { agentProviders } from '../../ai/src/configuration.js';
 import { ScreenSession, screenOptions } from './screen-session.js';
 import { directScreenContext, SummaryScreenContext } from './screen-conversation.js';
+import { ScreenInputGallery } from './screen-inputs.js';
+import { IncrementalScreenContext, type ScreenUploadInfo } from './screen-incremental.js';
 import { VoiceSession } from './voice-session.js';
 import { VoiceLog } from './voice-log.js';
 import { loadVoiceSettings } from './voice-settings.js';
@@ -309,13 +311,37 @@ export class CaptureService {
     const options = screenOptions.parse(params);
     const group = randomUUID();
     const configuration = loadConfiguration(this.directory) ?? defaultConfiguration();
-    const reader = options.context === 'summary' ? this.readerConfiguration() : undefined;
-    const context = reader
-      ? new SummaryScreenContext(
-          () => this.makeSession(reader, group, false),
-          (error) => this.warning(new Error(`屏幕概述预取已暂停：${messageOf(error)}`)),
-        )
-      : directScreenContext;
+    const gallery = new ScreenInputGallery(
+      (event, data) => this.emit(event, { sessionId: group, ...data }),
+      (error) => this.warning(new Error(`屏幕图片预览失败：${messageOf(error)}`)),
+    );
+    let context = directScreenContext;
+    if (options.context !== 'direct') {
+      const reader = this.readerConfiguration();
+      const createReader = () => this.makeSession(reader, group, false);
+      const reportFailure = (error: unknown) =>
+        this.warning(new Error(`屏幕概述预取已暂停：${messageOf(error)}`));
+      const reportRead = (frameId: number, readMs: number, upload?: ScreenUploadInfo) =>
+        this.emit('screenTiming', {
+          kind: 'summary',
+          sessionId: group,
+          at: new Date().toISOString(),
+          frameId,
+          reader: reader.model ?? reader.provider,
+          readMs,
+          ...upload,
+        });
+      context =
+        options.context === 'incremental'
+          ? new IncrementalScreenContext(
+              createReader,
+              options.fullFrameInterval,
+              reportFailure,
+              reportRead,
+              gallery,
+            )
+          : new SummaryScreenContext(createReader, reportFailure, reportRead, gallery);
+    }
     const source = this.platform.openScreen();
     let chat: ManagedConversation;
     try {
@@ -324,7 +350,7 @@ export class CaptureService {
       await source.close();
       throw error;
     }
-    const session = new ScreenSession(group, options, source, chat, context, this.emit);
+    const session = new ScreenSession(group, options, source, chat, context, this.emit, gallery);
     this.screen = session;
     return session.start();
   }

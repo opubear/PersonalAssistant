@@ -12,6 +12,7 @@ import {
 interface ConversationRequest {
   reply: PromiseWithResolvers<string | undefined>;
   signal?: AbortSignal;
+  onImageInput?: AgentPrompt['onImageInput'];
 }
 
 /** Keeps MCP parsing, image encoding and HTTP requests off the audio event loop. */
@@ -79,14 +80,19 @@ export class WorkerApiConversation implements ManagedConversation {
     }
   }
 
-  async respond({ signal, ...prompt }: AgentPrompt) {
-    const text = await this.request({ type: 'respond', id: ++this.sequence, prompt }, signal);
+  async respond({ signal, onImageInput, ...prompt }: AgentPrompt) {
+    const text = await this.request(
+      { type: 'respond', id: ++this.sequence, prompt, reportImages: !!onImageInput },
+      signal,
+      onImageInput,
+    );
     return text!;
   }
 
   private async request(
     command: Extract<ApiWorkerCommand, { type: 'start' | 'respond' }>,
     signal?: AbortSignal,
+    onImageInput?: AgentPrompt['onImageInput'],
   ) {
     if (this.closed) throw new Error('Agent 会话已停止。');
     const worker = this.worker;
@@ -94,7 +100,7 @@ export class WorkerApiConversation implements ManagedConversation {
       throw new Error('Agent 尚未就绪，请先启动会话。');
     signal?.throwIfAborted();
     const reply = Promise.withResolvers<string | undefined>();
-    this.requests.set(command.id, { reply, signal });
+    this.requests.set(command.id, { reply, signal, onImageInput });
     const cancel = () => {
       if (!this.closed) worker.postMessage({ type: 'cancel', id: command.id });
     };
@@ -119,7 +125,10 @@ export class WorkerApiConversation implements ManagedConversation {
     if (!request) return;
     if (message.type === 'error') request.reply.reject(restoreWorkerError(message.error));
     else if (message.type === 'result') request.reply.resolve(message.text);
-    else if (!this.closed && !request.signal?.aborted) this.onProgress?.(message.text);
+    else if (!this.closed && !request.signal?.aborted) {
+      if (message.type === 'imageInput') request.onImageInput?.(message.input);
+      else this.onProgress?.(message.text);
+    }
   }
 
   stop() {

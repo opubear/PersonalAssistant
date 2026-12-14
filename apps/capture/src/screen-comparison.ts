@@ -10,12 +10,19 @@ export interface ScreenSample {
 // Strategies receive normalized pixels, independent of PNG compression or metadata.
 export type FrameComparison = (previous: ScreenSample, current: ScreenSample) => boolean;
 
-export function sampleScreen(png: Buffer): ScreenSample {
+export function decodeScreen(png: Buffer) {
   if (png.length < 24 || png.length > maximumImageBytes || !png.subarray(0, 8).equals(pngSignature))
     throw new Error('屏幕截图格式无效或超过 20 MB。');
   const pixels = png.readUInt32BE(16) * png.readUInt32BE(20);
   if (!pixels || pixels > 64_000_000) throw new Error('屏幕截图尺寸无效或过大。');
-  const image = PNG.sync.read(png);
+  return PNG.sync.read(png);
+}
+
+export function sampleScreen(png: Buffer): ScreenSample {
+  return samplePixels(decodeScreen(png));
+}
+
+export function samplePixels(image: ReturnType<typeof decodeScreen>): ScreenSample {
   const scale = Math.min(1, 192 / image.width, 128 / image.height);
   const width = Math.max(1, Math.round(image.width * scale));
   const height = Math.max(1, Math.round(image.height * scale));

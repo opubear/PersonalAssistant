@@ -90,13 +90,20 @@ export class JsonlProcess {
     const id = randomUUID();
     return this.requestWire(id, JSON.stringify({ ...record, id }) + '\n', timeout);
   }
-  requestWire(id: string, payload: string | Uint8Array, timeout = 30_000): Promise<JsonRecord> {
+  requestWire(
+    id: string,
+    payload: string | Uint8Array,
+    timeout = 30_000,
+    onWritten?: () => void,
+  ): Promise<JsonRecord> {
     if (this.failure) return Promise.reject(this.failure);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.fail(new Error('子进程响应超时，已停止会话。')), timeout);
       timer.unref();
       this.pending.set(id, { resolve, reject, timer });
-      void this.write(payload).catch((error) => this.fail(error));
+      void this.write(payload)
+        .then(onWritten)
+        .catch((error) => this.fail(error));
     });
   }
   rpc(method: string, params: JsonRecord = {}, timeout?: number) {

@@ -33,7 +33,9 @@ class WaylandScreenTests(unittest.TestCase):
         self.assertTrue(all(samples))
         frames = screen.FrameEncoder(encoder)
         results = [frames.read(sample) for sample in [samples[0]] * 10 + [samples[1]]]
-        self.assertEqual(results[1:10], [{"unchanged": True}] * 9)
+        self.assertTrue(all(result.get("unchanged") for result in results[1:10]))
+        self.assertNotIn("comparisonMs", results[0])
+        self.assertTrue(all(result["comparisonMs"] >= 0 for result in results[1:]))
         encoded = [base64.b64decode(result["png"]) for result in results if "png" in result]
         self.assertEqual(len(encoded), 2)
         self.assertTrue(all(data.startswith(b"\x89PNG\r\n\x1a\n") for data in encoded))
@@ -45,7 +47,7 @@ class WaylandScreenTests(unittest.TestCase):
         frames = screen.FrameEncoder(encoder)
         with patch.object(screen, "encode", timeout), self.assertRaisesRegex(RuntimeError, "late sample"):
             frames.read(samples[0])
-        self.assertEqual(frames.read(samples[1]), results[-1])
+        self.assertEqual(frames.read(samples[1])["png"], results[-1]["png"])
         size = lambda result: len(json.dumps(result).encode())
         print(f"Wayland pixel fixture: 11→2 encodes; {10 * size(results[0]) + size(results[-1])}→"
               f"{sum(map(size, results))} payload bytes")

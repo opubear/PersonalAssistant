@@ -35,8 +35,8 @@ function frame(width, height, phase) {
 async function measure(frames, mode) {
   const processor = mode === 'worker' ? new ScreenFrameProcessor() : undefined;
   let previous;
-  const processFrame = (png) => {
-    if (processor) return processor.process(png, 'balanced');
+  const processFrame = async (png) => {
+    if (processor) return (await processor.process(png, 'balanced')).thumbnail;
     const current = sampleScreen(png);
     const thumbnail =
       !previous || frameComparisons.balanced(previous, current)

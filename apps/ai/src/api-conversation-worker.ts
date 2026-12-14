@@ -41,7 +41,13 @@ port.on('message', async (command: ApiWorkerCommand) => {
       turns.set(id, turn);
       ownsProgress = true;
       session.onProgress = (text) => send({ type: 'progress', id, text });
-      const text = await session.respond({ ...command.prompt, signal: turn.signal });
+      const text = await session.respond({
+        ...command.prompt,
+        signal: turn.signal,
+        onImageInput: command.reportImages
+          ? (input) => send({ type: 'imageInput', id, input })
+          : undefined,
+      });
       send({ type: 'result', id, text });
     }
   } catch (error) {

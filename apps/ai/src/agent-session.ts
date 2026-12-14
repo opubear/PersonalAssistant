@@ -179,6 +179,8 @@ export class AgentSession implements ManagedConversation {
     signal?.addEventListener('abort', cancel, { once: true });
     try {
       await submitted;
+      if (this.provider !== 'dsh' && images.length && !signal?.aborted)
+        request.onImageInput?.({ type: 'attachments', count: images.length });
       const text = await finished.promise;
       signal?.throwIfAborted();
       if (!text.trim()) throw new Error('Agent 结束了本轮，但没有返回文字回复。');
@@ -244,6 +246,10 @@ export class AgentSession implements ManagedConversation {
         images,
         turn,
         600_000,
+        () => {
+          if (!request.signal?.aborted)
+            request.onImageInput?.({ type: 'attachments', count: images.length });
+        },
       );
       turn.settled = true;
       if (result.stopReason !== 'end_turn') throw new Error(`dsh 未完成本轮：${result.stopReason}`);
@@ -285,6 +291,7 @@ export class AgentSession implements ManagedConversation {
     images: AgentImage[],
     turn: Turn,
     timeout?: number,
+    onWritten?: () => void,
   ) {
     const signal = turn.signal
       ? AbortSignal.any([turn.signal, this.lifetime.signal])
@@ -316,7 +323,7 @@ export class AgentSession implements ManagedConversation {
     }
     signal.throwIfAborted();
     turn.sent = true;
-    return connection.requestWire(id, payload, timeout);
+    return connection.requestWire(id, payload, timeout, onWritten);
   }
   stop() {
     this.stopped = true;

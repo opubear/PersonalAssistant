@@ -12,11 +12,12 @@ import {
   type ScreenFrame,
 } from './screen-conversation.js';
 import { ScreenMcpScope } from './screen-mcp.js';
+import type { ScreenInputGallery } from './screen-inputs.js';
 import { messageOf } from './files.js';
 
 export interface ScreenSource {
-  /** An unchanged frame can be skipped by sources with native change detection. */
-  capture(signal: AbortSignal): Promise<Buffer | undefined>;
+  /** Native change detection can return its timing without encoding a duplicate PNG. */
+  capture(signal: AbortSignal): Promise<{ png?: Buffer; comparisonMs?: number }>;
   close(): Promise<void>;
 }
 
@@ -27,13 +28,15 @@ export const screenOptions = z.object({
   comparison: z
     .enum(Object.keys(frameComparisons) as (keyof typeof frameComparisons)[])
     .default('balanced'),
-  context: z.enum(['direct', 'summary']).default('summary'),
+  context: z.enum(['direct', 'summary', 'incremental']).default('summary'),
+  fullFrameInterval: z.number().int().min(1).max(100).default(5),
 });
 
 export class ScreenSession {
   private readonly lifetime = new AbortController();
   private frames: ScreenFrame[] = [];
   private sequence = 0;
+  private lastAcceptedCaptureAt?: number;
   private sampling?: Promise<void>;
   private processor?: ScreenFrameProcessor;
   private preparingContext?: Promise<void>;
@@ -49,8 +52,9 @@ export class ScreenSession {
     private readonly chat: ManagedConversation,
     private readonly context: ScreenContextStrategy,
     private readonly emit: (event: string, data: Record<string, unknown>) => void,
+    private readonly gallery?: ScreenInputGallery,
   ) {
-    this.harness = new ScreenConversationHarness(chat, context);
+    this.harness = new ScreenConversationHarness(chat, context, gallery);
     const disconnect = this.chat.onDisconnect;
     this.chat.onDisconnect = (error) => {
       disconnect?.(error);
@@ -67,7 +71,7 @@ export class ScreenSession {
   async start() {
     this.emit('screenState', this.status());
     try {
-      if (this.options.context === 'summary') this.mcp = new ScreenMcpScope();
+      if (this.options.context !== 'direct') this.mcp = new ScreenMcpScope();
       await this.chat.start(this.mcp?.server);
       this.lifetime.signal.throwIfAborted();
       if (this.options.context === 'direct' && !this.chat.supportsImages)
@@ -88,13 +92,24 @@ export class ScreenSession {
     }
   }
   private async sample() {
-    const png = await this.source.capture(this.signal);
+    const { png, comparisonMs: nativeComparisonMs } = await this.source.capture(this.signal);
     this.signal.throwIfAborted();
-    if (!png) return false;
-    const thumbnail = await this.processor!.process(png, this.options.comparison);
+    const received = performance.now();
+    const capturedAt = new Date().toISOString();
+    const { thumbnail, comparisonMs } = png
+      ? await this.processor!.process(
+          png,
+          this.options.comparison,
+          this.options.context === 'incremental',
+        )
+      : {};
     this.signal.throwIfAborted();
-    if (thumbnail) {
-      const frame = { id: ++this.sequence, capturedAt: new Date().toISOString(), png };
+    let intervalMs: number | undefined;
+    if (png && thumbnail) {
+      if (this.lastAcceptedCaptureAt !== undefined)
+        intervalMs = received - this.lastAcceptedCaptureAt;
+      this.lastAcceptedCaptureAt = received;
+      const frame = { id: ++this.sequence, capturedAt, png };
       this.frames.push(frame);
       if (this.frames.length > 4) this.frames.shift();
       this.preparingContext = this.context.observe?.(this.frames, this.signal);
@@ -105,6 +120,15 @@ export class ScreenSession {
         thumbnail,
       });
     }
+    this.emit('screenTiming', {
+      kind: 'sample',
+      sessionId: this.id,
+      at: capturedAt,
+      frameId: thumbnail ? this.sequence : undefined,
+      intervalMs,
+      comparisonMs:
+        comparisonMs === undefined ? nativeComparisonMs : comparisonMs + (nativeComparisonMs ?? 0),
+    });
     return !!thumbnail;
   }
   private async sampleWithRetries(requireFrame = false) {
@@ -167,11 +191,13 @@ export class ScreenSession {
     this.state = 'stopping';
     this.emit('screenState', this.status());
     this.lifetime.abort(new Error('屏幕协作已停止。'));
+    this.gallery?.close();
     this.chat.stop();
     this.frames = [];
     this.stopping = Promise.allSettled([
       this.source.close(),
       this.processor?.close(),
+      this.context.close?.(),
       this.chat.close(),
       this.sampling,
       this.preparingContext,

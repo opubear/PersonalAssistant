@@ -58,9 +58,12 @@ class FrameEncoder:
         self.previous = None
 
     def read(self, sample):
+        started = time.perf_counter()
         current = frame_pixels(sample)
-        if current == self.previous:
-            return {"unchanged": True}
+        unchanged = current == self.previous
+        comparison_ms = (time.perf_counter() - started) * 1000
+        if unchanged:
+            return {"unchanged": True, "comparisonMs": comparison_ms}
         try:
             result = encode(sample, self.pixels, self.output)
         except RuntimeError:
@@ -69,6 +72,8 @@ class FrameEncoder:
                 if self.pipeline.set_state(state) == Gst.StateChangeReturn.FAILURE:
                     raise ScreenStreamEnded("无法重新启动 PNG 编码器。")
             raise
+        if self.previous is not None:
+            result["comparisonMs"] = comparison_ms
         self.previous = current
         return result
 

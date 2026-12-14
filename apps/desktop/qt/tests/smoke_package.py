@@ -1,4 +1,5 @@
 """Run the installed runtime with synthetic desktop, model and microphone processes."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -70,8 +71,16 @@ else:
 import { isMainThread } from 'node:worker_threads';
 import { writeFileSync } from 'node:fs';
 
-globalThis.fetch = async (_url, { body, signal }) => {
+globalThis.fetch = async (url, { body, signal, method }) => {
   if (isMainThread) throw new Error('API request ran on the capture event loop');
+  if (method === 'DELETE' && url.endsWith('/files/file-screen')) return Response.json({});
+  if (url.endsWith('/files') && body instanceof FormData) {
+    const png = Buffer.from(await body.get('file').arrayBuffer()).toString('base64');
+    if (png !== process.env.QIYI_TEST_SCREEN_PNG) throw new Error('unexpected screen upload');
+    return Response.json({ id: 'file-screen' });
+  }
+  if (url.endsWith('/responses') && JSON.parse(body).input.at(-1).content[1].file_id === 'file-screen')
+    return Response.json({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: '合成完整帧概述' }] }] });
   if (body.includes('中断合成测试')) {
     writeFileSync(process.env.QIYI_TEST_API_PENDING, 'pending');
     return new Promise((_, reject) => {
@@ -99,6 +108,19 @@ globalThis.fetch = async (_url, { body, signal }) => {
         "XDG_SESSION_TYPE": "x11",
         "TMPDIR": str(temporary),
     })
+    def preview(session_id, source, expected=None):
+        entry = service.wait(lambda item: item.get("event") == "screenInput"
+                             and item["data"].get("sessionId") == session_id
+                             and item["data"].get("source") == source)["data"]
+        image, = entry["images"]
+        path = Path(image["path"])
+        assert image["frameId"] == 1 and path.read_bytes() == base64.b64decode(PNG)
+        result = service.wait(lambda item: item.get("event") == "screenInputResult"
+                              and item["data"].get("sessionId") == session_id
+                              and item["data"].get("inputId") == entry["inputId"])["data"]
+        assert result["description"] and (expected is None or result["description"] == expected)
+        return path
+
     try:
         assert service.request("initialize")["protocolVersion"] == 1
         session = service.request("screen/start", {"context": "summary"})
@@ -106,6 +128,7 @@ globalThis.fetch = async (_url, { body, signal }) => {
         assert frame["data"]["thumbnail"].startswith("iVBOR")
         reply = service.request("screen/ask", {"sessionId": session["id"], "text": "检查合成画面"})
         assert reply["response"] == "已通过 MCP 读到合成画面", reply
+        paths = [preview(session["id"], "reader"), preview(session["id"], "tool", reply["response"])]
         voice_status = service.request("voice/status")
         if macos:
             assert not voice_status["supported"]
@@ -114,13 +137,22 @@ globalThis.fetch = async (_url, { body, signal }) => {
             assert active["state"] == "waiting", active
             service.request("voice/stop", {"screenSessionId": session["id"]})
         service.request("screen/stop")
+        assert all(not path.exists() for path in paths)
         assert service.request("voice/status")["state"] == "stopped"
         service.request("agent/start", {"configuration": {"provider": "openai", "basePrompt": ""}})
         service.request("agent/stop")
-        for context in ("direct", "summary"):
+        for context in ("direct", "summary", "incremental"):
+            if context == "incremental":
+                service.request("reader/configure", {"configuration": {"provider": "openai", "basePrompt": ""}})
             session = service.request("screen/start", {"context": context})
             reply = service.request("screen/ask", {"sessionId": session["id"], "text": "检查 API 合成画面"})
             assert reply["response"] == "API worker 收到合成画面", reply
+            if context != "direct":
+                preview(session["id"], "reader", "合成完整帧概述" if context == "incremental" else None)
+            path = preview(session["id"], "direct" if context == "direct" else "tool", reply["response"])
+            if context == "incremental":
+                service.wait(lambda item: item.get("data", {}).get("sessionId") == session["id"]
+                             and item["data"].get("uploadKind") == "full")
             if context == "summary":
                 blocked = service.send("screen/ask", {"sessionId": session["id"], "text": "中断合成测试"})
                 deadline = time.monotonic() + 5
@@ -131,6 +163,7 @@ globalThis.fetch = async (_url, { body, signal }) => {
                 assert "error" in service.wait(lambda record: record.get("id") == blocked)
             else:
                 service.request("screen/stop")
+            assert not path.exists()
     finally:
         service.close()
     assert service.process.returncode == 0

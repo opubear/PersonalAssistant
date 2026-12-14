@@ -111,6 +111,7 @@ export class ChatCompletions {
     json: boolean,
     signal?: AbortSignal,
     mcp?: ChatTools,
+    onToolImage?: (call: { name: string; arguments: string }) => void,
   ): Promise<string> {
     // One turn can contain one call per pinned frame. Then ask for the final answer.
     let calls = 0;
@@ -125,6 +126,7 @@ export class ChatCompletions {
       const results: {
         message: Extract<ChatMessage, { role: 'tool' }>;
         images: ChatContentPart[];
+        call: { name: string; arguments: string };
       }[] = [];
       for (const call of tool_calls) {
         signal?.throwIfAborted();
@@ -134,13 +136,13 @@ export class ChatCompletions {
             : { text: '已达到本轮原图读取上限。', images: [] };
         const message = { role: 'tool' as const, tool_call_id: call.id, content: text };
         messages.push(message);
-        if (images.length) results.push({ message, images });
+        if (images.length) results.push({ message, images, call: call.function });
       }
       const attachments: ChatContentPart[] = [];
       let remaining = this.requestLimit
         ? this.requestLimit - Buffer.byteLength(this.encode(messages, json, mcp, calls >= 4)) - 2048
         : Infinity;
-      for (const { message, images } of results) {
+      for (const { message, images, call } of results) {
         const label = {
           type: 'text' as const,
           text: `工具调用 ${message.tool_call_id} 返回的原图`,
@@ -155,6 +157,7 @@ export class ChatCompletions {
           remaining -= bytes;
         }
         attachments.push(...parts);
+        onToolImage?.(call);
       }
       if (attachments.length) messages.push({ role: 'user', content: attachments });
     }

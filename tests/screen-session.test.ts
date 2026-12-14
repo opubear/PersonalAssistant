@@ -10,6 +10,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { ApiConversation } from '../apps/ai/src/api-conversation.js';
 import { ScreenMcpScope } from '../apps/capture/src/screen-mcp.js';
+import { ScreenInputGallery } from '../apps/capture/src/screen-inputs.js';
 import { PNG } from 'pngjs';
 import type { AgentPrompt, ManagedConversation } from '../apps/ai/src/conversation.js';
 import { frameComparisons, sampleScreen } from '../apps/capture/src/screen-comparison.js';
@@ -59,18 +60,28 @@ test('screen comparison filters noise, distinguishes localized changes, and acce
     intervalMs: 1000,
     comparison: 'balanced',
     context: 'summary',
+    fullFrameInterval: 5,
   });
   assert.throws(() => screenOptions.parse({ intervalMs: 0 }));
   assert.throws(() => screenOptions.parse({ comparison: 'unknown' }));
+  for (const fullFrameInterval of [0, 1.5, 101])
+    assert.throws(() => screenOptions.parse({ context: 'incremental', fullFrameInterval }));
 });
 
 test('sampling compares accepted frames, never overlaps, and continues during a pinned model turn', async (t) => {
   const originals = [0, 0, 15, 30, 249, 1, 249, 1, 249].map((color) => png(16, 16, 0, color));
   const ids: number[] = [];
+  const timings: Record<string, unknown>[] = [];
   let captures = 0,
     active = 0;
+  t.mock.method(performance, 'now', () => captures * 1000);
   const submitted = Promise.withResolvers<AgentPrompt>();
   const release = Promise.withResolvers<string>();
+  const uploads: { event: string; data: Record<string, unknown> }[] = [];
+  const gallery = new ScreenInputGallery(
+    (event, data) => uploads.push({ event, data }),
+    (error) => assert.fail(String(error)),
+  );
   const session = new ScreenSession(
     'one',
     { ...screenOptions.parse({ context: 'direct' }), intervalMs: 15 },
@@ -79,18 +90,26 @@ test('sampling compares accepted frames, never overlaps, and continues during a 
         assert.equal(++active, 1);
         await delay(2);
         active--;
-        return originals[Math.min(captures++, originals.length - 1)]!;
+        const index = captures++;
+        if (index === 1) return { comparisonMs: 2.5 }; // Native duplicate, no PNG.
+        return {
+          png: originals[Math.min(index, originals.length - 1)]!,
+          comparisonMs: index === 0 ? undefined : 0.5,
+        };
       },
       async close() {},
     },
     agent(async (prompt) => {
+      prompt.onImageInput?.({ type: 'attachments', count: 1 });
       submitted.resolve(prompt);
       return release.promise;
     }),
     directScreenContext,
     (name, data) => {
       if (name === 'screenFrame') ids.push(Number(data.id));
+      if (name === 'screenTiming') timings.push(data);
     },
+    gallery,
   );
   t.after(() => {
     release.resolve('done');
@@ -98,19 +117,48 @@ test('sampling compares accepted frames, never overlaps, and continues during a 
   });
   await session.start();
   assert.deepEqual(ids, [1]);
+  assert.equal(uploads.length, 0);
   const answer = session.ask('what is on the initial screen?');
   assert.throws(() => session.ask('another turn'), /上一条/);
   const deadline = AbortSignal.timeout(5000);
   while (captures < 9 || ids.length < 7) await delay(5, undefined, { signal: deadline });
   assert.deepEqual(ids, [1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(
+    timings.slice(0, 4).map((entry) => entry.frameId),
+    [1, undefined, undefined, 2],
+  );
+  assert.deepEqual(
+    timings.slice(0, 5).map((entry) => entry.intervalMs),
+    [undefined, undefined, undefined, 3000, 1000],
+  );
+  assert.equal(timings[0]!.comparisonMs, undefined);
+  assert.equal(timings[1]!.comparisonMs, 2.5);
+  assert.ok(Number(timings[2]!.comparisonMs) > 0.5);
+  assert.ok(timings.every((entry) => entry.sessionId === 'one' && entry.kind === 'sample'));
   const prompt = await submitted.promise;
   assert.equal(prompt.images?.length, 1);
   const path = prompt.images![0]!.path;
   assert.deepEqual(readFileSync(path), originals[0]);
+  assert.deepEqual(
+    uploads.map(({ event }) => event),
+    ['screenInput'],
+  );
+  const preview = uploads[0]!.data;
+  assert.equal(preview.source, 'direct');
+  assert.equal(preview.question, 'what is on the initial screen?');
+  const [shown] = preview.images as [{ frameId: number; path: string }];
+  assert.equal(shown.frameId, 1);
+  assert.deepEqual(readFileSync(shown.path), originals[0]);
   release.resolve('done');
   assert.deepEqual(await answer, { response: 'done', frameIds: [1] });
   assert.ok(!existsSync(path));
+  assert.deepEqual(uploads[1], {
+    event: 'screenInputResult',
+    data: { inputId: preview.inputId, description: 'done' },
+  });
+  assert.ok(existsSync(shown.path));
   await session.stop();
+  assert.ok(!existsSync(shown.path));
   const stopped = captures;
   await delay(40);
   assert.equal(captures, stopped);
@@ -126,7 +174,7 @@ test('stopping during the first capture discards even a late platform result', a
     {
       async capture() {
         entered.resolve();
-        return late.promise;
+        return { png: await late.promise };
       },
       async close() {},
     },
@@ -288,9 +336,21 @@ test('API main chat can answer summaries directly or request a specific image vi
   );
   t.after(() => api.close());
   await api.start(scope.server);
+  const uploads: { name: string; data: Record<string, unknown> }[] = [];
+  const gallery = new ScreenInputGallery(
+    (name, data) => uploads.push({ name, data }),
+    (error) => assert.fail(String(error)),
+  );
+  t.after(() => gallery.close());
   const harness = new ScreenConversationHarness(
     api,
-    new SummaryScreenContext(() => agent(async () => 'screen summary')),
+    new SummaryScreenContext(
+      () => agent(async () => 'screen summary'),
+      undefined,
+      undefined,
+      gallery,
+    ),
+    gallery,
   );
   const directory = await mkdtemp(join(scope.directory, 'turn-'));
   const turn = new ScreenTurn(
@@ -301,6 +361,20 @@ test('API main chat can answer summaries directly or request a specific image vi
   );
   for (let i = 0; i < 3; i++) assert.equal(await harness.answer(turn, scope), 'done');
   assert.equal(round, 4);
+  assert.deepEqual(
+    uploads.map(({ name, data }) => [name, data.source ?? data.description]),
+    [
+      ['screenInput', 'reader'],
+      ['screenInputResult', 'screen summary'],
+      ['screenInput', 'tool'],
+      ['screenInputResult', 'done'],
+    ],
+  );
+  const tool = uploads[2]!.data;
+  const [image] = tool.images as [{ frameId: number; path: string }];
+  assert.equal(tool.question, 'question');
+  assert.equal(image.frameId, 1);
+  assert.deepEqual(readFileSync(image.path), original);
 });
 
 test('prefetch replaces a foreground reader cancelled during startup', async () => {
@@ -343,14 +417,18 @@ test('missing summaries use two readers and retain capture order', async () => {
   let active = 0;
   let peak = 0;
   let reads = 0;
-  const context = new SummaryScreenContext(() =>
-    agent(async ({ images }) => {
-      reads++;
-      peak = Math.max(peak, ++active);
-      await delay(20);
-      active--;
-      return images![0]!.path.match(/frame-\d/)![0];
-    }),
+  const reports: { id: number; readMs: number }[] = [];
+  const context = new SummaryScreenContext(
+    () =>
+      agent(async ({ images }) => {
+        reads++;
+        peak = Math.max(peak, ++active);
+        await delay(20);
+        active--;
+        return images![0]!.path.match(/frame-\d/)![0];
+      }),
+    undefined,
+    (id, readMs) => reports.push({ id, readMs }),
   );
   const chat = agent(async () => '');
   const turn = new ScreenTurn('question', frames, '', new AbortController().signal);
@@ -363,6 +441,8 @@ test('missing summaries use two readers and retain capture order', async () => {
   assert.match(text, /frame-1.*frame-2.*frame-3.*frame-4/);
   assert.equal(peak, 2);
   assert.equal(reads, 4);
+  assert.deepEqual(reports.map(({ id }) => id).sort(), [1, 2, 3, 4]);
+  assert.ok(reports.every(({ readMs }) => readMs >= 10));
 });
 
 test('slow cumulative changes publish every fourth one-percent step and retain four accepted frames', async (t) => {
@@ -378,7 +458,7 @@ test('slow cumulative changes publish every fourth one-percent step and retain f
     { ...screenOptions.parse({ context: 'direct' }), intervalMs: 5 },
     {
       async capture() {
-        return originals[Math.min(sampled++, originals.length - 1)]!;
+        return { png: originals[Math.min(sampled++, originals.length - 1)]! };
       },
       async close() {},
     },
@@ -414,10 +494,10 @@ test('a bad frame can recover, overruns yield between captures and persistent fa
     {
       async capture(signal) {
         times.push(performance.now());
-        if (times.length === 2) return Buffer.from('bad PNG');
+        if (times.length === 2) return { png: Buffer.from('bad PNG') };
         if (times.length >= 5) throw new Error('unavailable');
         await delay(40, undefined, { signal });
-        return png(16, 16, 0, times.length * 30);
+        return { png: png(16, 16, 0, times.length * 30) };
       },
       async close() {
         closed++;

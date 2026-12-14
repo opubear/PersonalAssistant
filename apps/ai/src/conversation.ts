@@ -9,14 +9,20 @@ export interface AgentImage {
   mimeType: string;
 }
 
+export type AgentImageInput =
+  { type: 'attachments'; count: number } | { type: 'tool'; name: string; arguments: string };
+
 export interface AgentPrompt {
   text: string;
   images?: AgentImage[];
+  onImageInput?: (input: AgentImageInput) => void;
   includeBasePrompt?: boolean;
   reportsProgress?: boolean;
   responseFormat?: 'json';
   signal?: AbortSignal;
   history?: { question: string; contextVersion: string };
+  /** A turn in the continuous visual reader, anchored by its latest full screen. */
+  screenFrame?: 'full' | 'regions';
 }
 
 export interface AgentInteraction {

@@ -2013,7 +2013,7 @@ test('screen voice shares the typed conversation and frame summaries, and releas
       async capture() {
         assert.fail('screen voice must use the existing sharing session');
       },
-      openScreen: () => ({ capture: async () => png, close: async () => {} }),
+      openScreen: () => ({ capture: async () => ({ png }), close: async () => {} }),
     },
     (name, data) => {
       if (name === 'screenVoiceTurn') turns.push(data);
@@ -2184,7 +2184,13 @@ test('DeepSeek keeps a fitting image prefix and identifies omitted originals', a
     await writeFile(image.path, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
     await truncate(image.path, 19 * 1024 * 1024);
     await session.start();
-    const reply = await session.respond({ text: '比较两张图', images: [image, image] });
+    const inputs: unknown[] = [];
+    const reply = await session.respond({
+      text: '比较两张图',
+      images: [image, image],
+      onImageInput: (input) => inputs.push(input),
+    });
+    assert.deepEqual(inputs, [{ type: 'attachments', count: 1 }]);
     assert.match(reply, /1 张图片因模型请求体积限制仅使用概述/);
     assert.equal(calls, 1);
   } finally {
@@ -3161,7 +3167,7 @@ test('screen voice cancellation retires only its pending interaction and leaves 
       async capture() {
         assert.fail();
       },
-      openScreen: () => ({ capture: async () => image, close: async () => {} }),
+      openScreen: () => ({ capture: async () => ({ png: image }), close: async () => {} }),
     },
     (name, data) => events.push({ name, data }),
     false,

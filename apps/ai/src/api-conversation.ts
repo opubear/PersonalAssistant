@@ -1,5 +1,6 @@
 import { readFile, stat } from 'node:fs/promises';
 import { apiSupportsImages } from './api-image-support.js';
+import { ApiScreenHistory } from './api-screen-history.js';
 import {
   ChatCompletions,
   providerModel,
@@ -26,6 +27,7 @@ export class ApiConversation implements ManagedConversation {
   private readonly lifetime = new AbortController();
   private client?: ChatCompletions;
   private mcp?: SessionMcpClient;
+  private screenHistory?: ApiScreenHistory;
   private turn?: Promise<string>;
   private history: { question: string; answer: string; size: number }[] = [];
   private historySize = 0;
@@ -80,6 +82,15 @@ export class ApiConversation implements ManagedConversation {
       : this.lifetime.signal;
     const images = prompt.images ?? [];
     if (images.length && !this.supportsImages) throw new Error('当前模型不支持图片输入。');
+    if (prompt.screenFrame) {
+      this.screenHistory ??= new ApiScreenHistory(
+        providerModel(this.provider, this.model, this.env),
+        this.fetcher,
+      );
+      return this.screenHistory.respond(prompt.screenFrame, prompt.text, images, signal, () =>
+        prompt.onImageInput?.({ type: 'attachments', count: images.length }),
+      );
+    }
     const messages: ChatMessage[] = [];
     if (prompt.includeBasePrompt !== false && this.basePrompt)
       messages.push({ role: 'system', content: this.basePrompt });
@@ -98,7 +109,16 @@ export class ApiConversation implements ManagedConversation {
       ? await this.attachImages(client, messages, json, prompt.text, images, signal)
       : 0;
     if (!images.length) messages.push({ role: 'user', content: prompt.text });
-    const result = await client.complete(messages, json, signal, json ? undefined : this.mcp);
+    signal.throwIfAborted();
+    if (images.length)
+      prompt.onImageInput?.({ type: 'attachments', count: images.length - omitted });
+    const result = await client.complete(
+      messages,
+      json,
+      signal,
+      json ? undefined : this.mcp,
+      (call) => prompt.onImageInput?.({ type: 'tool', ...call }),
+    );
     const answer = omitted
       ? `${result}\n\n本轮有 ${omitted} 张图片因模型请求体积限制仅使用概述。`
       : result;
@@ -175,6 +195,7 @@ export class ApiConversation implements ManagedConversation {
     this.stop();
     this.closing = (async () => {
       await Promise.allSettled([this.turn, this.mcp?.close()]);
+      await this.screenHistory?.close();
       this.onClosed?.();
     })();
     return this.closing;

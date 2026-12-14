@@ -19,6 +19,7 @@ export class ScreenMcpScope {
     args: [fileURLToPath(new URL('./screen-frame-mcp.mjs', import.meta.url)), this.socket],
   };
   private active?: ScreenTurn;
+  private onFrameRead?: (id: number) => void;
   private readonly responses = new Set<ServerResponse>();
   private closed = false;
   private readonly http = createServer((request, response) => {
@@ -40,6 +41,11 @@ export class ScreenMcpScope {
       turn.signal.removeEventListener('abort', cancel);
     });
     response.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': frame.png.length });
+    const read = this.onFrameRead;
+    if (read)
+      response.once('finish', () => {
+        if (!turn.signal.aborted) read(frame.id);
+      });
     response.end(frame.png);
   });
   private readonly ready = new Promise<void>((resolve, reject) => {
@@ -51,16 +57,22 @@ export class ScreenMcpScope {
     void this.ready.catch(() => {});
   }
 
-  async withFrames(turn: ScreenTurn, answer: () => Promise<string>) {
+  async withFrames(
+    turn: ScreenTurn,
+    answer: () => Promise<string>,
+    onFrameRead?: (id: number) => void,
+  ) {
     await this.ready;
     turn.signal.throwIfAborted();
     this.active = turn;
+    this.onFrameRead = onFrameRead;
     try {
       const response = await answer();
       turn.signal.throwIfAborted();
       return response;
     } finally {
       this.active = undefined;
+      this.onFrameRead = undefined;
       for (const response of this.responses) {
         if (!response.writableFinished) response.destroy();
       }

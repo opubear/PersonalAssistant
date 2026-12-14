@@ -693,7 +693,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   assert.equal((await platform.status()).platform, 'macOS');
   rmSync(join(directory, 'blocked'));
   const restarted = platform.openScreen();
-  assert.deepEqual(await restarted.capture(new AbortController().signal), png);
+  assert.deepEqual(await restarted.capture(new AbortController().signal), { png });
   writeFileSync(join(directory, 'revoked'), '');
   await assert.rejects(restarted.capture(new AbortController().signal), ScreenCaptureEnded);
   writeFileSync(join(directory, 'probe-failed'), '');
