@@ -190,12 +190,12 @@ export class ApiConversation implements ManagedConversation {
     this.clearHistory();
   }
 
-  close() {
+  close(onScreenCleanupProgress?: () => void) {
     if (this.closing) return this.closing;
     this.stop();
     this.closing = (async () => {
       await Promise.allSettled([this.turn, this.mcp?.close()]);
-      await this.screenHistory?.close();
+      await this.screenHistory?.close(onScreenCleanupProgress);
       this.onClosed?.();
     })();
     return this.closing;

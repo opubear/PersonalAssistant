@@ -31,6 +31,7 @@ export class ApiScreenHistory {
   private imageIds: string[] = [];
   private owned = new Set<string>();
   private cleanup = Promise.resolve();
+  private onCloseProgress?: () => void;
 
   constructor(
     private readonly config: ModelConfig,
@@ -142,7 +143,8 @@ export class ApiScreenHistory {
   private async release(ids: string[]) {
     // Failed deletions are retried at close. The upload TTL also covers a
     // process exit between a successful upload and receipt of its ID.
-    for (let offset = 0; offset < ids.length; offset += 6)
+    for (let offset = 0; offset < ids.length; offset += 6) {
+      this.onCloseProgress?.();
       await Promise.allSettled(
         ids.slice(offset, offset + 6).map(async (id) => {
           const response = await this.request(
@@ -151,14 +153,17 @@ export class ApiScreenHistory {
             2500,
           );
           this.owned.delete(id);
-          await response.body?.cancel();
+          void response.body?.cancel().catch(() => {});
         }),
       );
+    }
   }
 
-  async close() {
+  async close(onProgress?: () => void) {
     this.history = [];
     this.imageIds = [];
+    this.onCloseProgress = onProgress;
+    if (this.owned.size) this.onCloseProgress?.();
     await this.cleanup;
     await this.release([...this.owned]);
   }

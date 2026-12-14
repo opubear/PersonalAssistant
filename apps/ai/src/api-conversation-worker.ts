@@ -19,7 +19,7 @@ port.on('message', async (command: ApiWorkerCommand) => {
     if (closing) return;
     closing = true;
     try {
-      await session.close();
+      await session.close(() => send({ type: 'screenCleanupProgress' }));
     } finally {
       port.close();
     }

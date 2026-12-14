@@ -582,6 +582,9 @@ export class CaptureService {
       this.sessions.delete(session);
       this.cancelInteractions((value) => value.session === session);
     };
+    session.onScreenCleanupProgress = () => {
+      if (this.closing) this.emit('screenCleanupProgress', {});
+    };
     session.onInteraction = (request, answer) => {
       if (
         this.closing ||

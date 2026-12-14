@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer as createHttpServer } from 'node:http';
 import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
 import { AssistantClient, HttpTransport } from '@qiyi/client';
 import type { Memory, MemoryInput } from '@qiyi/contracts';
 import { DesktopController, type CaptureTransport } from '../apps/desktop/src/controller.js';
@@ -383,6 +384,61 @@ test('capture IPC reads a chunked 4 MiB frame and seals the connection on the fi
   await client.ended;
   assert.equal(exits, 1);
   assert.equal(events, 0);
+});
+
+test('desktop shutdown lets the API reader finish every batch of slow screen-file deletions', { timeout: 15000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'qiyi-screen-cleanup-'));
+  const picture = join(root, 'frame.png');
+  const deleted = join(root, 'deleted.jsonl');
+  const mock = join(root, 'mock-fetch.mjs');
+  writeFileSync(picture, png);
+  writeFileSync(mock, `
+    import { appendFileSync } from 'node:fs';
+    import { setTimeout } from 'node:timers/promises';
+    let uploads = 0;
+    globalThis.fetch = async (url, { method, signal }) => {
+      if (method === 'DELETE') {
+        await setTimeout(1800, undefined, { signal });
+        appendFileSync(${JSON.stringify(deleted)}, JSON.stringify(url.split('/').at(-1)) + '\\n');
+        return Response.json({ deleted: true });
+      }
+      if (url.endsWith('/files')) return Response.json({ id: 'file-' + ++uploads });
+      if (url.endsWith('/responses')) return Response.json({ status: 'completed', output: [
+        { type: 'message', content: [{ type: 'output_text', text: 'synthetic screen' }] },
+      ] });
+      throw new Error('Unexpected model request');
+    };
+  `);
+  const fixture = join(root, 'capture.mjs');
+  writeFileSync(fixture, `
+    import { createInterface } from 'node:readline';
+    import { WorkerApiConversation } from ${JSON.stringify(new URL('../apps/ai/src/worker-api-conversation.ts', import.meta.url).href)};
+    process.env.QIYI_OPENAI_API_KEY = 'fixture';
+    const emit = (record) => process.stdout.write(JSON.stringify(record) + '\\n');
+    const session = new WorkerApiConversation('openai', '');
+    createInterface({ input: process.stdin }).on('line', async (line) => {
+      const { id } = JSON.parse(line);
+      await session.start();
+      const image = { path: ${JSON.stringify(picture)}, mimeType: 'image/png' };
+      for (const [screenFrame, count] of [['full', 1], ['regions', 6], ['regions', 6], ['regions', 6]]) {
+        await session.respond({ text: 'synthetic screen', screenFrame, images: Array(count).fill(image) });
+      }
+      emit({ id, result: 'uploaded' });
+    }).once('close', async () => {
+      session.onScreenCleanupProgress = () => emit({ event: 'screenCleanupProgress', data: {} });
+      await session.close();
+    });
+  `);
+  const fake = join(root, 'capture');
+  const command = [process.execPath, '--import', import.meta.resolve('tsx'), '--import', pathToFileURL(mock).href, fixture]
+    .map(argument => "'" + argument.replaceAll("'", "'\\''") + "'").join(' ');
+  writeFileSync(fake, `#!/bin/sh\nexec ${command}\n`, { mode: 0o700 });
+  const client = new CaptureClient(fake, root, false);
+  t.after(async () => { await client.close(); rmSync(root, { recursive: true, force: true }); });
+  assert.equal(await client.request('prepare'), 'uploaded');
+  await client.close();
+  const removed = readFileSync(deleted, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(removed.sort(), Array.from({ length: 19 }, (_, i) => `file-${i + 1}`).sort());
 });
 
 test('desktop shutdown cancels an in-flight RPC once and closes both temporary WAL databases', { timeout: 7000 }, async t => {

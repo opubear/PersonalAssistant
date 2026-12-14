@@ -1,8 +1,12 @@
 #include "backend_client.h"
 #include <QJsonDocument>
-#include <QTimer>
 
 BackendClient::BackendClient(QObject *parent) : BackendGateway(parent) {
+    shutdownDeadline_.setSingleShot(true);
+    shutdownDeadline_.setInterval(6000);
+    connect(&shutdownDeadline_, &QTimer::timeout, this, [this] {
+        if (closing_ && isRunning()) process_.kill();
+    });
     connect(&process_, &QProcess::readyReadStandardOutput, this, &BackendClient::consume);
     connect(&process_, &QProcess::readyReadStandardError, this, [this] {
         diagnostics_ += process_.readAllStandardError();
@@ -24,12 +28,14 @@ BackendClient::BackendClient(QObject *parent) : BackendGateway(parent) {
     });
     connect(&process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error != QProcess::FailedToStart) return;
+        shutdownDeadline_.stop();
         const auto message = "无法启动后端：" + process_.errorString();
         failPending(message);
         if (!closing_) emit disconnected(message);
         emit stopped();
     });
     connect(&process_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [this](int code, QProcess::ExitStatus) {
+        shutdownDeadline_.stop();
         consume();
         const auto message = QString("后端已退出（%1）。\n%2").arg(code).arg(QString::fromUtf8(diagnostics_));
         failPending(message);
@@ -105,7 +111,10 @@ void BackendClient::consume() {
         }
         const auto record = document.object();
         if (record.contains("event")) {
-            emit eventReceived(record.value("event").toString(), record.value("data").toObject());
+            const auto name = record.value("event").toString();
+            if (name == "screenCleanupProgress") {
+                if (shutdownDeadline_.isActive()) shutdownDeadline_.start();
+            } else emit eventReceived(name, record.value("data").toObject());
         } else {
             const auto callback = pending_.take(record.value("id").toString());
             if (callback) callback(record.value("result"), record.value("error").toObject().value("message").toString());
@@ -128,9 +137,6 @@ void BackendClient::shutdown() {
     if (closing_) return;
     if (process_.state() == QProcess::Running && !invalid_) request("shutdown", {});
     closing_ = true;
+    shutdownDeadline_.start();
     process_.closeWriteChannel();
-    // The service normally exits after 2.5 seconds of agent cleanup.
-    QTimer::singleShot(6000, this, [this, revision = processRevision_] {
-        if (closing_ && revision == processRevision_ && isRunning()) process_.kill();
-    });
 }

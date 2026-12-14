@@ -19,11 +19,13 @@ interface ConversationRequest {
 export class WorkerApiConversation implements ManagedConversation {
   readonly supportsImages: boolean;
   onProgress?: (text: string) => void;
+  onScreenCleanupProgress?: () => void;
   onDisconnect?: (error: Error) => void;
   onClosed?: () => void;
   private worker?: Worker;
   private ended?: Promise<void>;
   private closing?: Promise<void>;
+  private closeDeadline?: NodeJS.Timeout;
   private closed = false;
   private ready = false;
   private requests = new Map<number, ConversationRequest>();
@@ -121,6 +123,13 @@ export class WorkerApiConversation implements ManagedConversation {
   }
 
   private receive(message: ApiWorkerMessage) {
+    if (message.type === 'screenCleanupProgress') {
+      // Each batch has its own request deadlines. Allow the worker to keep
+      // closing while batches advance, with the same guard for a stalled worker.
+      this.closeDeadline?.refresh();
+      this.onScreenCleanupProgress?.();
+      return;
+    }
     const request = this.requests.get(message.id);
     if (!request) return;
     if (message.type === 'error') request.reply.reject(restoreWorkerError(message.error));
@@ -151,9 +160,12 @@ export class WorkerApiConversation implements ManagedConversation {
       return Promise.resolve();
     }
     worker.postMessage({ type: 'close' } satisfies ApiWorkerCommand);
-    const deadline = setTimeout(() => void worker.terminate(), 5000);
+    const deadline = (this.closeDeadline = setTimeout(() => void worker.terminate(), 5000));
     deadline.unref();
-    this.closing = this.ended!.finally(() => clearTimeout(deadline));
+    this.closing = this.ended!.finally(() => {
+      clearTimeout(deadline);
+      this.closeDeadline = undefined;
+    });
     return this.closing;
   }
 }

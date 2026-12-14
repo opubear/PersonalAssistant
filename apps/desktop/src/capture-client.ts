@@ -9,6 +9,7 @@ export class CaptureClient {
   private chunks: Buffer[] = [];
   private frameBytes = 0;
   private closing = false;
+  private closeDeadline?: NodeJS.Timeout;
   readonly ended: Promise<void>;
   onEvent: (name: string, data: Record<string, unknown>) => void = () => {};
   onExit: (error: Error) => void = () => {};
@@ -39,7 +40,7 @@ export class CaptureClient {
   }
   private consume(data: Buffer) {
     let start = 0;
-    while (!this.closing && start < data.length) {
+    while ((!this.closing || this.closeDeadline) && start < data.length) {
       const newline = data.indexOf(10, start);
       const chunk = data.subarray(start, newline < 0 ? data.length : newline);
       this.frameBytes += chunk.length;
@@ -57,9 +58,14 @@ export class CaptureClient {
       try { value = JSON.parse(line); }
       catch { this.terminate(new Error('截图服务返回无效 JSON')); return; }
       if (value && typeof value.event === 'string') {
+        if (this.closing) {
+          if (value.event !== 'screenCleanupProgress') continue;
+          this.closeDeadline?.refresh();
+        }
         try { this.onEvent(value.event, value.data ?? {}); }
         catch (error) { console.error('处理截图服务事件失败', error); }
-      } else if (value && typeof value.id === 'string' && ('result' in value || typeof value.error?.message === 'string')) {
+      } else if (this.closing) continue;
+      else if (value && typeof value.id === 'string' && ('result' in value || typeof value.error?.message === 'string')) {
         const pending = this.pending.get(value.id);
         this.pending.delete(value.id);
         if (value.error) pending?.reject(new Error(value.error.message));
@@ -69,14 +75,14 @@ export class CaptureClient {
   }
   private seal(error: Error) {
     this.closing = true;
-    this.chunks = [];
-    this.frameBytes = 0;
     for (const pending of this.pending.values()) pending.reject(error);
     this.pending.clear();
   }
   private terminate(error: Error) {
     if (this.closing) return;
     this.seal(error);
+    this.chunks = [];
+    this.frameBytes = 0;
     this.child.kill();
     this.onExit(error);
   }
@@ -85,8 +91,12 @@ export class CaptureClient {
       this.seal(new Error('截图服务正在关闭'));
       this.child.stdin.end();
     }
-    const timer = setTimeout(() => this.child.kill('SIGKILL'), 4500);
-    await this.ended;
-    clearTimeout(timer);
+    this.closeDeadline ??= setTimeout(() => this.child.kill('SIGKILL'), 4500);
+    try {
+      await this.ended;
+    } finally {
+      clearTimeout(this.closeDeadline);
+      this.closeDeadline = undefined;
+    }
   }
 }

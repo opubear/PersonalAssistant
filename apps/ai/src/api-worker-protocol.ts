@@ -36,6 +36,7 @@ export function restoreWorkerError({ name, code, message }: WorkerError) {
 }
 
 export type ApiWorkerMessage =
+  | { type: 'screenCleanupProgress' }
   | { type: 'imageInput'; id: number; input: AgentImageInput }
   | { type: 'progress'; id: number; text: string }
   | { type: 'result'; id: number; text?: string }

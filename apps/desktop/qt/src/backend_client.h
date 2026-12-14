@@ -3,6 +3,7 @@
 #include <QJsonObject>
 #include "backend_gateway.h"
 #include <QProcess>
+#include <QTimer>
 #include <functional>
 
 class BackendClient final : public BackendGateway {
@@ -18,6 +19,7 @@ private:
     void consume();
     void failPending(const QString &reason);
     QProcess process_;
+    QTimer shutdownDeadline_;
     QByteArray buffer_;
     qsizetype consumed_ = 0;
     qsizetype scanned_ = 0;

@@ -51,6 +51,7 @@ export interface ManagedConversation extends Conversation {
   readonly supportsImages: boolean;
   onInteraction?: (interaction: AgentInteraction, answer: (value: AgentAnswer) => void) => void;
   onProgress?: (text: string) => void;
+  onScreenCleanupProgress?: () => void;
   onDisconnect?: (error: Error) => void;
   onClosed?: () => void;
 }
