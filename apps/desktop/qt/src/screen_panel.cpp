@@ -1,18 +1,58 @@
 #include "screen_panel.h"
+#include "screen_input_view.h"
 #include "viewmodels/desktop_view_model.h"
 #include "viewmodels/screen_view_model.h"
 #include <QComboBox>
 #include <QDateTime>
 #include <QDoubleSpinBox>
+#include <QGroupBox>
 #include <QHBoxLayout>
+#include <QJsonArray>
 #include <QLabel>
-#include <QListWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSettings>
 #include <QShortcut>
+#include <QSpinBox>
 #include <QTextBrowser>
 #include <QVBoxLayout>
+
+namespace {
+QString durationText(const QJsonValue &value) {
+    if (!value.isDouble()) return QStringLiteral("—");
+    const double ms = value.toDouble();
+    if (ms >= 1000) return QString::number(ms / 1000, 'f', 2) + " s";
+    return QString::number(ms, 'f', 2) + " ms";
+}
+
+QString timingLine(const QJsonObject &data) {
+    const auto timestamp = QDateTime::fromString(data.value("at").toString(), Qt::ISODateWithMs);
+    const auto time = timestamp.toLocalTime().toString("HH:mm:ss.zzz");
+    const auto frameId = data.value("frameId");
+    if (!frameId.isDouble())
+        return QString("%1 · 画面无变化 · 差异计算 %2").arg(time, durationText(data.value("comparisonMs")));
+    const auto frame = QString("画面 #%1").arg(frameId.toInt());
+    if (data.value("kind") == "summary") {
+        QString upload;
+        if (data.value("uploadKind") == "full") upload = " · 完整帧";
+        if (data.value("uploadKind") == "regions") {
+            QStringList positions;
+            for (const auto &item : data.value("regions").toArray()) {
+                const auto rect = item.toObject();
+                positions << QString("(%1, %2) %3×%4").arg(rect.value("x").toInt()).arg(rect.value("y").toInt())
+                                 .arg(rect.value("width").toInt()).arg(rect.value("height").toInt());
+            }
+            upload = " · 局部 " + positions.join("、");
+        }
+        return QString("%1 · %2 · %3 读图至概述 %4")
+            .arg(time, frame, data.value("reader").toString(), durationText(data.value("readMs"))) + upload;
+    }
+    const auto interval = data.value("intervalMs");
+    const auto gap = interval.isDouble() ? durationText(interval) : QStringLiteral("首张");
+    return QString("%1 · %2 · 采纳间隔 %3 · 差异计算 %4")
+        .arg(time, frame, gap, durationText(data.value("comparisonMs")));
+}
+}
 
 ScreenPanel::ScreenPanel(ScreenViewModel &model, DesktopViewModel &desktop, QWidget *parent) : QWidget(parent) {
     auto *layout = new QVBoxLayout(this);
@@ -34,31 +74,65 @@ ScreenPanel::ScreenPanel(ScreenViewModel &model, DesktopViewModel &desktop, QWid
     comparison->addItem("灵敏变化检测", "sensitive");
     auto *context = new QComboBox;
     context->setObjectName("screenContext");
-    context->addItem("概述优先 · MCP 按需读图", "summary");
-    context->addItem("直接发送原图", "direct");
+    context->addItem("概述优先 · 全屏读图", "summary");
+    context->addItem("直接发送原图（全屏）", "direct");
+    context->addItem("局部上传 · 连续读图", "incremental");
     comparison->setCurrentIndex(qMax(0, comparison->findData(QSettings().value("screen/comparison", "balanced"))));
     controls->addWidget(comparison);
-    controls->addWidget(context);
     controls->addStretch();
     auto *toggle = new QPushButton("开始共享");
     toggle->setObjectName("screenToggle");
     toggle->setProperty("primary", true);
     controls->addWidget(toggle);
+    auto *uploads = new QHBoxLayout;
+    layout->addLayout(uploads);
+    uploads->addWidget(new QLabel("画面策略"));
+    uploads->addWidget(context);
+    auto *cadenceLabel = new QLabel("完整帧间隔");
+    auto *cadence = new QSpinBox;
+    cadence->setObjectName("screenFullFrameInterval");
+    cadence->setAccessibleName("完整帧间隔");
+    cadence->setRange(1, 100);
+    cadence->setSuffix(" 次上传");
+    cadence->setValue(QSettings().value("screen/fullFrameInterval", 5).toInt());
+    cadence->setToolTip("首帧发送全屏。设为 5 时，随后每 5 次画面上传发送一张完整帧。");
+    uploads->addWidget(cadenceLabel);
+    uploads->addWidget(cadence);
+    uploads->addStretch();
+    const auto showCadence = [context, cadence, cadenceLabel] {
+        const bool incremental = context->currentData() == "incremental";
+        cadence->setVisible(incremental);
+        cadenceLabel->setVisible(incremental);
+        context->setToolTip(incremental
+            ? "同一读图会话依次接收完整帧和带位置的局部帧。API 读图使用限时图片文件，在替换完整帧或结束共享时清理。"
+            : "");
+    };
+    connect(context, &QComboBox::currentIndexChanged, this, showCadence);
+    showCadence();
     auto *status = new QLabel;
     status->setObjectName("screenStatus");
     status->setWordWrap(true);
     status->setTextFormat(Qt::PlainText);
     layout->addWidget(status);
-    auto *frames = new QListWidget;
-    frames->setObjectName("screenFrames");
-    frames->setViewMode(QListView::IconMode);
-    frames->setMovement(QListView::Static);
-    frames->setWrapping(false);
-    frames->setIconSize(QSize(128, 76));
-    frames->setGridSize(QSize(144, 104));
-    frames->setFixedHeight(124);
-    frames->setAccessibleName("最近四张变化画面");
+    auto *frames = new ScreenInputView;
     layout->addWidget(frames);
+    connect(&model, &ScreenViewModel::imageInput, frames, &ScreenInputView::addInput);
+    connect(&model, &ScreenViewModel::imageResult, frames, &ScreenInputView::setResult);
+    auto *timingGroup = new QGroupBox("调试耗时");
+    auto *timingLayout = new QVBoxLayout(timingGroup);
+    auto *timingLog = new QPlainTextEdit;
+    timingLog->setObjectName("screenTimingLog");
+    timingLog->setAccessibleName("截图和读图耗时");
+    timingLog->setReadOnly(true);
+    timingLog->setMaximumBlockCount(300);
+    timingLog->setFixedHeight(timingLog->fontMetrics().lineSpacing() * 3 + 14);
+    timingLayout->addWidget(timingLog);
+    layout->addWidget(timingGroup);
+    timingGroup->hide();
+    connect(&model, &ScreenViewModel::timing, this, [timingGroup, timingLog](const QJsonObject &data) {
+        timingLog->appendPlainText(timingLine(data));
+        timingGroup->show();
+    });
     auto *chat = new QTextBrowser;
     chat->setObjectName("screenTranscript");
     layout->addWidget(chat, 1);
@@ -122,23 +196,22 @@ ScreenPanel::ScreenPanel(ScreenViewModel &model, DesktopViewModel &desktop, QWid
     shortcut->setContext(Qt::WidgetWithChildrenShortcut);
     connect(shortcut, &QShortcut::activated, send, &QPushButton::click);
     connect(send, &QPushButton::clicked, this, [&model, input] { model.ask(input->toPlainText()); });
-    connect(toggle, &QPushButton::clicked, this, [&model, interval, comparison, context] {
+    connect(toggle, &QPushButton::clicked, this, [&model, interval, comparison, context, cadence] {
         if (model.state() != "stopped") { model.stop(); return; }
         QSettings settings;
         settings.setValue("screen/seconds", interval->value());
         settings.setValue("screen/comparison", comparison->currentData());
-        model.start(qRound(interval->value() * 1000), comparison->currentData().toString(), context->currentData().toString());
+        settings.setValue("screen/fullFrameInterval", cadence->value());
+        model.start(qRound(interval->value() * 1000), comparison->currentData().toString(),
+                    context->currentData().toString(), cadence->value());
     });
-    connect(&model, &ScreenViewModel::newSession, this, [frames, chat] { frames->clear(); chat->clear(); });
+    connect(&model, &ScreenViewModel::newSession, this, [frames, chat, timingLog, timingGroup] {
+        frames->clear();
+        chat->clear();
+        timingLog->clear();
+        timingGroup->hide();
+    });
     connect(&model, &ScreenViewModel::sessionEnded, this, [context] { context->setCurrentIndex(0); });
-    connect(&model, &ScreenViewModel::frame, this, [frames](const QJsonObject &data) {
-        QPixmap thumbnail;
-        if (!thumbnail.loadFromData(QByteArray::fromBase64(data.value("thumbnail").toString().toLatin1()), "PNG")) return;
-        if (frames->count() >= 4) delete frames->takeItem(0);
-        const auto time = QDateTime::fromString(data.value("capturedAt").toString(), Qt::ISODateWithMs).toLocalTime();
-        frames->addItem(new QListWidgetItem(QIcon(thumbnail), QString("#%1 · %2").arg(data.value("id").toInt()).arg(time.toString("HH:mm:ss"))));
-        frames->scrollToBottom();
-    });
     connect(&model, &ScreenViewModel::message, this, [chat](const QString &who, const QString &text) {
         chat->append("<b>" + who.toHtmlEscaped() + "</b><br>" + text.toHtmlEscaped().replace('\n', "<br>"));
     });
@@ -151,6 +224,7 @@ ScreenPanel::ScreenPanel(ScreenViewModel &model, DesktopViewModel &desktop, QWid
         interval->setEnabled(stopped);
         comparison->setEnabled(stopped);
         context->setEnabled(stopped);
+        cadence->setEnabled(stopped);
         toggle->setEnabled(model.connected() && model.supported() && state != "stopping");
         toggle->setText(stopped ? "开始共享" : state == "starting" ? "取消启动" : "结束共享");
         send->setEnabled(state == "sharing" && !model.asking());
@@ -158,7 +232,8 @@ ScreenPanel::ScreenPanel(ScreenViewModel &model, DesktopViewModel &desktop, QWid
         const QString hint = stopped ? "开始后采集屏幕，提问时使用最近四张变化画面及已配置的模型。"
                              : state == "starting" ? "正在启动问答模型，等候首张屏幕画面…"
                              : state == "stopping" ? "正在结束共享…"
-                             : "正在共享屏幕 · 本轮使用所选的画面上下文";
+                             : context->currentData() == "direct" ? "正在共享屏幕 · 提问后显示发给问答模型的原图"
+                             : "正在共享屏幕 · 图片发送后显示，读图完成后附上描述";
         status->setText(model.detail().isEmpty() ? hint : model.detail());
         if (stopped) frames->clear();
     };

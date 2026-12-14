@@ -25,9 +25,11 @@ ScreenViewModel::ScreenViewModel(BackendGateway &backend, QObject *parent) : QOb
         if (name == "screenProgress" && data.value("sessionId").toString() == id_ &&
             state_ == "sharing" && asking())
             emit progress(data.value("text").toString());
-        if (name == "screenFrame" && data.value("sessionId").toString() == id_ &&
-            (state_ == "starting" || state_ == "sharing"))
-            emit frame(data);
+        if (data.value("sessionId").toString() == id_ && (state_ == "starting" || state_ == "sharing")) {
+            if (name == "screenInput") emit imageInput(data);
+            else if (name == "screenInputResult") emit imageResult(data);
+            else if (name == "screenTiming") emit timing(data);
+        }
         if (name == "screenVoiceTurn" && data.value("sessionId").toString() == id_ && state_ == "sharing") {
             const auto phase = data.value("state").toString();
             voiceAsking_ = phase == "asking";
@@ -45,6 +47,7 @@ ScreenViewModel::ScreenViewModel(BackendGateway &backend, QObject *parent) : QOb
 void ScreenViewModel::update(const QJsonObject &status) {
     const auto id = status.value("id").toString();
     const auto state = status.value("state").toString("stopped");
+    if (!id.isEmpty() && id_ != id && (state == "starting" || state == "sharing")) emit newSession();
     if ((id_ != id && state_ == "sharing") || (state == "stopped" && state_ != state))
         ++revision_;
     if (id_ != id || state == "stopped" || state == "stopping") {
@@ -63,14 +66,15 @@ void ScreenViewModel::update(const QJsonObject &status) {
     emit changed();
 }
 
-void ScreenViewModel::start(int intervalMs, const QString &comparison, const QString &context) {
+void ScreenViewModel::start(int intervalMs, const QString &comparison, const QString &context, int fullFrameInterval) {
     if (!connected_ || !supported_ || state_ != "stopped") return;
     const auto revision = ++revision_;
     detail_.clear();
     state_ = "starting";
     emit newSession();
     emit changed();
-    backend_.request("screen/start", {{"intervalMs", intervalMs}, {"comparison", comparison}, {"context", context}},
+    backend_.request("screen/start", {{"intervalMs", intervalMs}, {"comparison", comparison},
+                                      {"context", context}, {"fullFrameInterval", fullFrameInterval}},
                      [this, revision](const QJsonValue &value, const QString &error) {
         if (revision != revision_ || state_ != "starting") return;
         if (!error.isEmpty())

@@ -113,7 +113,11 @@ Agent 的权限请求显示为独立对话框，必须由用户明确提交。�
 
 ## 屏幕协作的扩展接口
 
-`screen/start` 创建独立的问答模型会话和采样任务，`screen/ask` 按会话 ID 提问，`screen/stop` 取消采样和正在进行的模型请求。Qt 接收 `screenFrame` 事件的小图和编号。原图在服务内按最近四张变化画面滚动保留。每次提问固定一份快照，可在采样继续滚动时稳定读取原图。
+`screen/start` 创建独立的问答模型会话和采样任务，`screen/ask` 按会话 ID 提问，`screen/stop` 取消采样和正在进行的模型请求。`screenFrame` 事件报告采样编号和缩略图。原图在服务内按最近四张变化画面滚动保留。每次提问固定一份快照，可在采样继续滚动时稳定读取原图。
+
+Qt 的图片预览订阅 `screenInput` 和 `screenInputResult`。两类事件使用相同的 `sessionId` 和 `inputId` 关联。前者按模型附件顺序提供本机 PNG 路径、画面编号、采集时间，局部附件还携带裁图范围 `rect` 和变化范围 `change`。来源 `reader` 对应读图模型，`direct` 和 `tool` 分别对应直接提问和按需读取原图。后者携带该次读图描述、问答回复或错误。预览路径在最近四次图片上传的窗口内有效，结束共享时清理。
+
+`screen/start` 的 `context` 可选 `summary`（默认）、`direct` 或 `incremental`。局部上传使用 `incremental`，`fullFrameInterval` 指定两次完整帧之间的成功上传间隔，取值 1–100，默认 5。连续读图会话顺序接收完整帧和裁图，位置使用全屏左上角为原点的像素坐标。调试事件 `screenTiming` 在读图成功后返回 `uploadKind`（`full` 或 `regions`）以及各变化区域的 `x`、`y`、`width` 和 `height`。主问答仍可按编号读取本轮完整画面。
 
 - 在 `apps/capture/src/screen-comparison.ts` 实现 `FrameComparison` 并加入 `frameComparisons`，即可通过 `screen/start.comparison` 选择新算法。比较器可读取相邻采样的原始 PNG、尺寸和归一化像素。桌面的选项在 `screen_panel.cpp`。
 - 在 `apps/capture/src/screen-conversation.ts` 实现 `ScreenContextStrategy.prepare`，把本轮画面转换为文字和图片附件。由 `ScreenConversationHarness` 交给同一个问答会话。策略可实现 `observe`，在采集到变化画面时提前准备上下文。默认策略会后台生成概述，提问时复用已完成和正在处理的结果。主对话通过标准 stdio MCP 发现并调用 `read_screen_frame({"id":2})`，返回 MCP 的 PNG 图片内容块。Codex 与 dsh 使用会话级服务器配置，Pi 通过会话扩展注册，Chat Completions 适配器将模型的函数调用转发给 MCP 客户端。本机临时目录只在本轮主对话执行期间公开固定的画面编号。

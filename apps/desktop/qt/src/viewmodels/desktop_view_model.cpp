@@ -559,7 +559,8 @@ void DesktopViewModel::shutdown() {
     backend_.shutdown();
 }
 void DesktopViewModel::handleEvent(const QString &name, const QJsonObject &data) {
-    if (state_.closing)
+    if (state_.closing || name == "screenTiming" || name == "screenFrame" ||
+        name == "screenInput" || name == "screenInputResult")
         return;
     if (name == "libraryChanged") {
         refreshLibrary();

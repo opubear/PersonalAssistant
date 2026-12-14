@@ -11,7 +11,7 @@ class ScreenViewModel final : public QObject {
     bool connected() const { return connected_; }
     bool supported() const { return supported_; }
     bool asking() const { return asking_ || voiceAsking_; }
-    void start(int intervalMs, const QString &comparison, const QString &context);
+    void start(int intervalMs, const QString &comparison, const QString &context, int fullFrameInterval = 5);
     void stop();
     void ask(const QString &text);
   signals:
@@ -19,7 +19,9 @@ class ScreenViewModel final : public QObject {
     void newSession();
     void sessionEnded();
     void progress(const QString &text);
-    void frame(const QJsonObject &data);
+    void imageInput(const QJsonObject &data);
+    void imageResult(const QJsonObject &data);
+    void timing(const QJsonObject &data);
     void message(const QString &who, const QString &text);
     void accepted(const QString &text);
 

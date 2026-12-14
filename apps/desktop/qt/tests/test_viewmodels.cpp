@@ -143,6 +143,30 @@ class ViewModelTests final : public QObject {
         backend.take("screen/stop").reply({}, {});
         QCOMPARE(vm.state(), "stopped");
     }
+    void screenTimingOnlyUpdatesTheActiveScreenPanel() {
+        FakeBackend backend;
+        DesktopViewModel desktop(backend, {}, {}, false, {});
+        ScreenViewModel screen(backend);
+        backend.initialize();
+        emit backend.eventReceived("screenState", {{"id", "current"}, {"state", "starting"}});
+        QSignalSpy timings(&screen, &ScreenViewModel::timing);
+        QSignalSpy inputs(&screen, &ScreenViewModel::imageInput);
+        QSignalSpy results(&screen, &ScreenViewModel::imageResult);
+        QSignalSpy desktopChanges(&desktop, &DesktopViewModel::stateChanged);
+        emit backend.eventReceived("screenTiming", {{"sessionId", "old"}, {"kind", "summary"}});
+        QVERIFY(timings.isEmpty());
+        emit backend.eventReceived("screenTiming", {{"sessionId", "current"}, {"kind", "sample"}});
+        QCOMPARE(timings.size(), 1);
+        emit backend.eventReceived("screenFrame", {{"sessionId", "current"}, {"id", 1}});
+        emit backend.eventReceived("screenInput", {{"sessionId", "old"}, {"inputId", 1}});
+        emit backend.eventReceived("screenInputResult", {{"sessionId", "old"}, {"inputId", 1}});
+        QVERIFY(inputs.isEmpty() && results.isEmpty());
+        emit backend.eventReceived("screenInput", {{"sessionId", "current"}, {"inputId", 1}});
+        emit backend.eventReceived("screenInputResult", {{"sessionId", "current"}, {"inputId", 1}});
+        QCOMPARE(inputs.size(), 1);
+        QCOMPARE(results.size(), 1);
+        QVERIFY(desktopChanges.isEmpty());
+    }
     void uploadAndServerSettingsRejectOverlappingRequestsAndAlwaysReply() {
         FakeBackend backend;
         MemoryViewModel vm(backend);

@@ -17,6 +17,7 @@ target_include_directories(qiyi_presentation PUBLIC src)
 
 add_library(qiyi_qt_ui STATIC
     src/screen_panel.cpp src/screen_panel.h
+    src/screen_input_view.cpp src/screen_input_view.h
     src/ui_theme.cpp src/ui_theme.h
     src/image_preview.cpp src/image_preview.h
     src/backend_client.cpp src/backend_client.h

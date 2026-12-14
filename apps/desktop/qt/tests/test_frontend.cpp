@@ -5,6 +5,7 @@
 #include "image_preview.h"
 #include "memory_panel.h"
 #include "screen_panel.h"
+#include "screen_input_view.h"
 #include "viewmodels/screen_view_model.h"
 #include <QAction>
 #include <QFileInfo>
@@ -22,6 +23,7 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QDoubleSpinBox>
+#include <QSpinBox>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTreeWidget>
@@ -38,8 +40,10 @@
 class DeferredFrontendBackend final : public BackendGateway {
 public:
     QList<QPair<QString, Reply>> pending;
+    QJsonObject screenStartOptions;
     void start(const QString &, const QString &, bool, const QStringList &) override {}
-    void request(const QString &method, const QJsonObject &, Reply reply) override {
+    void request(const QString &method, const QJsonObject &params, Reply reply) override {
+        if (method == "screen/start") screenStartOptions = params;
         if (method == "memory/list") { if (reply) reply(QJsonArray{}, {}); }
         else pending.append({method, std::move(reply)});
     }
@@ -71,6 +75,41 @@ private slots:
     }
     void cleanupTestCase() { qputenv("PATH", originalPath_); }
 
+    void screenImageDescriptionsFollowTheirOwnUpload() {
+        QTemporaryDir directory;
+        const auto path = directory.filePath("image.png");
+        QImage png(32, 24, QImage::Format_RGB32);
+        png.fill(Qt::green);
+        QVERIFY(png.save(path));
+        ScreenInputView view;
+        auto *history = view.findChild<QListWidget *>("screenFrames");
+        auto *description = view.findChild<QPlainTextEdit *>("screenInputDescription");
+        const auto add = [&](int id) {
+            view.addInput({{"inputId", id}, {"source", "reader"},
+                           {"images", QJsonArray{QJsonObject{{"frameId", id}, {"path", path}}}}});
+        };
+        add(1);
+        add(2);
+        view.setResult({{"inputId", 1}, {"description", "<第一帧>"}});
+        QCOMPARE(description->toPlainText(), "正在读图…");
+        history->setCurrentRow(0);
+        QCOMPARE(description->toPlainText(), "<第一帧>");
+        view.setResult({{"inputId", 2}, {"error", "连接已断开"}});
+        add(3);
+        QCOMPARE(description->toPlainText(), "<第一帧>");
+        history->setCurrentRow(1);
+        QVERIFY(description->toPlainText().contains("连接已断开"));
+        add(4);
+        add(5);
+        QCOMPARE(history->count(), 4);
+        QVERIFY(description->toPlainText().contains("连接已断开"));
+        view.setResult({{"inputId", 1}, {"description", "过期"}});
+        view.clear();
+        view.setResult({{"inputId", 2}, {"description", "过期"}});
+        QCOMPARE(history->count(), 0);
+        QVERIFY(description->toPlainText().isEmpty());
+    }
+
     void screenStartFailureRetainsStrategyUntilTheSessionEnds() {
         BackendClient backend;
         DesktopViewModel desktop(backend, {}, {}, false, {});
@@ -91,6 +130,34 @@ private slots:
         QCOMPARE(model.state(), "sharing");
         emit backend.eventReceived("screenState", {{"id", "screen"}, {"state", "stopped"}});
         QCOMPARE(context->currentData().toString(), "summary");
+    }
+
+    void incrementalScreenUploadsExposeTheConfiguredCadence() {
+        DeferredFrontendBackend backend;
+        DesktopViewModel desktop(backend, {}, {}, false, {});
+        ScreenViewModel model(backend);
+        ScreenPanel panel(model, desktop);
+        emit backend.connected({});
+        auto *context = panel.findChild<QComboBox *>("screenContext");
+        auto *cadence = panel.findChild<QSpinBox *>("screenFullFrameInterval");
+        QVERIFY(cadence && cadence->isHidden());
+        QCOMPARE(cadence->value(), 5);
+        context->setCurrentIndex(context->findData("incremental"));
+        QVERIFY(!cadence->isHidden());
+        cadence->setValue(3);
+        panel.findChild<QPushButton *>("screenToggle")->click();
+        QCOMPARE(backend.screenStartOptions.value("context").toString(), "incremental");
+        QCOMPARE(backend.screenStartOptions.value("fullFrameInterval").toInt(), 3);
+        QVERIFY(!cadence->isEnabled());
+        emit backend.eventReceived("screenState", {{"id", "session"}, {"state", "sharing"}});
+        emit backend.eventReceived("screenTiming", {{"sessionId", "session"}, {"kind", "summary"},
+            {"frameId", 2}, {"uploadKind", "regions"},
+            {"regions", QJsonArray{QJsonObject{{"x", 20}, {"y", 40}, {"width", 30}, {"height", 10}}}}});
+        QVERIFY(panel.findChild<QPlainTextEdit *>("screenTimingLog")->toPlainText().contains("(20, 40) 30×10"));
+        emit backend.eventReceived("screenState", {{"id", "session"}, {"state", "stopped"}});
+        QCOMPARE(context->currentData().toString(), "summary");
+        QVERIFY(cadence->isHidden());
+        QSettings().remove("screen/fullFrameInterval");
     }
 
     void closeWhileBackendIsStartingCompletesAsynchronously() {
@@ -393,6 +460,9 @@ else:
         auto *toggle = window.findChild<QPushButton *>("screenToggle");
         auto *send = window.findChild<QPushButton *>("screenAsk");
         auto *frames = window.findChild<QListWidget *>("screenFrames");
+        auto *images = window.findChild<QListWidget *>("screenInputImages");
+        auto *description = window.findChild<QPlainTextEdit *>("screenInputDescription");
+        auto *timings = window.findChild<QPlainTextEdit *>("screenTimingLog");
         auto *input = window.findChild<QPlainTextEdit *>("screenInput");
         QTRY_VERIFY(toggle->isEnabled() && toggle->isVisible());
         auto *screenVoice = window.findChild<QPushButton *>("screenVoiceButton");
@@ -401,6 +471,14 @@ else:
         QCOMPARE(window.findChild<QComboBox *>("screenContext")->currentData().toString(), "summary");
         QTest::mouseClick(toggle, Qt::LeftButton);
         QTRY_COMPARE_WITH_TIMEOUT(frames->count(), 1, 8000);
+        QCOMPARE(images->count(), 1);
+        QTRY_VERIFY(!images->item(0)->icon().isNull());
+        QTRY_VERIFY(description->toPlainText().contains("Codex Luna"));
+        QVERIFY(timings);
+        QTRY_VERIFY(timings->isVisible());
+        QVERIFY(timings->toPlainText().contains("画面 #1 · 采纳间隔 首张 · 差异计算 —"));
+        QTRY_VERIFY_WITH_TIMEOUT(timings->toPlainText().contains("画面 #1 · gpt-6-luna 读图至概述"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(timings->toPlainText().contains("画面无变化 · 差异计算"), 5000);
         QTRY_VERIFY(send->isEnabled());
         QTRY_VERIFY(screenVoice->isEnabled());
         input->setPlainText("画面里有什么？");
@@ -410,11 +488,52 @@ else:
         sample.fill(Qt::red);
         QVERIFY(sample.save(directory.filePath("test.png")));
         QTRY_COMPARE_WITH_TIMEOUT(frames->count(), 2, 5000);
+        QTRY_VERIFY(timings->toPlainText().contains("画面 #2 · 采纳间隔 "));
+        QVERIFY(!timings->toPlainText().contains("画面 #2 · 采纳间隔 首张"));
         QTest::mouseClick(toggle, Qt::LeftButton);
         QTRY_COMPARE(frames->count(), 0);
         QVERIFY(!screenVoice->isEnabled());
         QVERIFY(!send->isEnabled());
         QCOMPARE(window.findChild<QTreeWidget *>("libraryList")->topLevelItemCount(), 0);
+
+        // Two distant updates must show the two delivered crops in attachment order.
+        auto *strategy = window.findChild<QComboBox *>("screenContext");
+        strategy->setCurrentIndex(strategy->findData("incremental"));
+        sample = QImage(480, 240, QImage::Format_RGB32);
+        sample.fill(Qt::white);
+        QVERIFY(sample.save(directory.filePath("test.png")));
+        QTest::mouseClick(toggle, Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(frames->count(), 1, 8000);
+        {
+            QPainter painter(&sample);
+            painter.fillRect(40, 24, 76, 26, QColor("#dbeafe"));
+            painter.fillRect(336, 180, 80, 28, QColor("#176d50"));
+            painter.setPen(Qt::black);
+            painter.drawText(QRect(40, 24, 76, 26), Qt::AlignCenter, "10:45");
+            painter.setPen(Qt::white);
+            painter.drawText(QRect(336, 180, 80, 28), Qt::AlignCenter, "已保存");
+        }
+        QVERIFY(sample.save(directory.filePath("test.png")));
+        QTRY_COMPARE_WITH_TIMEOUT(frames->count(), 2, 8000);
+        QCOMPARE(images->count(), 2);
+        QTRY_VERIFY(!images->item(0)->icon().isNull() && !images->item(1)->icon().isNull());
+        QTRY_VERIFY(description->toPlainText().contains("Codex Luna"));
+        QVERIFY(images->item(0)->toolTip().contains("变化范围 (40, 24) 76×26"));
+        const auto crop = images->item(1)->data(Qt::UserRole).toString();
+        QCOMPARE(QImage(crop), sample.copy(324, 168, 104, 52).convertToFormat(QImage(crop).format()));
+        const auto preview = qEnvironmentVariable("QIYI_SCREEN_INPUT_PREVIEW");
+        if (!preview.isEmpty()) QVERIFY(window.grab().save(preview));
+        emit images->itemActivated(images->item(1));
+        auto *original = images->window()->findChild<QDialog *>();
+        QVERIFY(original && original->isVisible());
+        frames->setCurrentRow(0);
+        QCOMPARE(images->count(), 1);
+        QCOMPARE(images->item(0)->text(), "完整帧 #1");
+        QTest::mouseClick(toggle, Qt::LeftButton);
+        QTRY_COMPARE(frames->count(), 0);
+        QCOMPARE(images->count(), 0);
+        QVERIFY(description->toPlainText().isEmpty());
+        QVERIFY(!QFileInfo::exists(crop));
         window.close();
     }
 #endif
